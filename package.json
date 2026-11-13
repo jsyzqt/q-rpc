@@ -36,7 +36,7 @@
         "typescript": "^5.7.2"
     },
     "np": {
-        "2fa": true
+        "2fa": false
     },
     "publishConfig": {
         "access": "public",
