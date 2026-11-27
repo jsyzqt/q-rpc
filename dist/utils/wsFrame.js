@@ -1,0 +1,69 @@
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.decodeFrame = exports.encodeFrame = exports.toUint8Array = void 0;
+const binaryCodec_1 = require("./binaryCodec");
+const HEADER_LENGTH_BYTES = 4;
+const toUint8Array = async (data) => {
+    if (data instanceof Uint8Array) {
+        return data;
+    }
+    if (data instanceof ArrayBuffer) {
+        return new Uint8Array(data);
+    }
+    if (ArrayBuffer.isView(data)) {
+        return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    }
+    if (typeof Blob !== 'undefined' && data instanceof Blob) {
+        return new Uint8Array(await data.arrayBuffer());
+    }
+    return new Uint8Array(data);
+};
+exports.toUint8Array = toUint8Array;
+const encodeFrame = async (payload) => {
+    const { payload: cleanPayload, binaries } = (0, binaryCodec_1.extractBinary)(payload);
+    const metas = [];
+    const parts = [];
+    for (const item of binaries) {
+        const bytes = await (0, exports.toUint8Array)(item.data);
+        metas.push({ id: item.id, length: bytes.byteLength });
+        parts.push(bytes);
+    }
+    const header = { payload: cleanPayload, binaries: metas };
+    const headerBytes = new TextEncoder().encode(JSON.stringify(header));
+    const bodyLength = parts.reduce((sum, part) => sum + part.byteLength, 0);
+    const frame = new Uint8Array(HEADER_LENGTH_BYTES + headerBytes.byteLength + bodyLength);
+    new DataView(frame.buffer).setUint32(0, headerBytes.byteLength, false);
+    frame.set(headerBytes, HEADER_LENGTH_BYTES);
+    let offset = HEADER_LENGTH_BYTES + headerBytes.byteLength;
+    for (const part of parts) {
+        frame.set(part, offset);
+        offset += part.byteLength;
+    }
+    return frame;
+};
+exports.encodeFrame = encodeFrame;
+const decodeFrame = (data, binaryType = 'uint8array') => {
+    const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const headerLength = view.getUint32(0, false);
+    const headerStart = HEADER_LENGTH_BYTES;
+    const headerEnd = headerStart + headerLength;
+    const header = JSON.parse(new TextDecoder().decode(bytes.subarray(headerStart, headerEnd)));
+    let offset = headerEnd;
+    const binaries = [];
+    for (const meta of header.binaries) {
+        const slice = bytes.slice(offset, offset + meta.length);
+        offset += meta.length;
+        let value = slice;
+        if (binaryType === 'arraybuffer') {
+            value = slice.buffer;
+        }
+        else if (binaryType === 'blob' && typeof Blob !== 'undefined') {
+            value = new Blob([slice]);
+        }
+        binaries.push({ id: meta.id, data: value });
+    }
+    return (0, binaryCodec_1.restoreBinary)(header.payload, binaries);
+};
+exports.decodeFrame = decodeFrame;
+//# sourceMappingURL=wsFrame.js.map

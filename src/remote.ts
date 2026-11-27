@@ -1,4 +1,4 @@
-import { rpcResponse, rpcRequest } from './core';
+import { rpcResponse, rpcRequest } from './interfaces';
 import { serializationError } from './utils/serializationError';
 import { checkVariableType, VariableCheckUnitType } from './utils/typeCheck';
 
@@ -44,7 +44,8 @@ export class qRPCServer<T> {
             ];
 
     constructor(private readonly registerService: any) {
-        this.serviceMethods = Reflect.ownKeys(Object.getPrototypeOf(this.registerService));
+        this.serviceMethods = Reflect.ownKeys(Object.getPrototypeOf(this.registerService))
+            .filter(name => name !== 'constructor');
     }
 
     public regSev(): T {

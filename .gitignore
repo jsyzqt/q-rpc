@@ -3,4 +3,5 @@
 # dependencies
 /node_modules
 /test
+/aicoding
 .npmrc

@@ -1,1 +1,206 @@
 # q-rpc
+
+Lightweight RPC for TypeScript/JavaScript. A client calls methods on a remote
+service object through a pluggable channel; JSON and raw binary data
+(`ArrayBuffer`, typed arrays / `Buffer`, `Blob` / `File`) travel transparently in
+**both directions**.
+
+Works in modern browsers and Node 18+ (relies on the global Fetch API,
+`FormData`, `Blob` and `Response`).
+
+## Install
+
+```bash
+npm install @jsyzqt/q-rpc
+```
+
+## Transports
+
+The transport is chosen, not hard-coded. Client transports implement
+`QrpcClientTransport` and server transports implement `QrpcServerTransport`, and
+both support the same JSON + bidirectional binary semantics.
+
+| transport   | client            | server              | persistent | server push |
+| ----------- | ----------------- | ------------------- | ---------- | ----------- |
+| `http`      | `FetchChannel`    | `HttpServerTransport` | no       | no          |
+| `websocket` | `WebSocketChannel`| `QrpcWsServer`      | yes        | yes         |
+
+Pick one with the factories, or construct the classes directly:
+
+```ts
+import { createClientTransport, createServerTransport } from '@jsyzqt/q-rpc';
+
+const channel = createClientTransport({ type: 'websocket', url: 'ws://localhost:3000/rpc' });
+const transport = createServerTransport(server, { type: 'http' });
+```
+
+`transport.supportsServerPush` tells you whether the chosen transport can receive
+server push.
+
+## Server
+
+Register a plain class as a service and mount the middleware. `QrpcParser.rpc`
+handles both `application/json` and `multipart/form-data` requests, and encodes
+binary return values as `multipart/form-data`:
+
+```ts
+import express from 'express';
+import { qRPCServer, RemoteChannel } from '@jsyzqt/q-rpc';
+
+class MathService {
+    add(a: number, b: number) {
+        return a + b;
+    }
+
+    // binary arguments are received as Node Buffers
+    echoBytes(data: Buffer) {
+        return data;
+    }
+
+    makeBytes() {
+        return Buffer.from([1, 2, 3, 4]);
+    }
+}
+
+const app = express();
+const server = new qRPCServer(new MathService());
+
+app.post('/rpc', RemoteChannel.QrpcParser.rpc(server));
+
+app.listen(3000);
+```
+
+## Client
+
+Use `FetchChannel`. It automatically switches to `multipart/form-data` when
+arguments contain binary data, and decodes multipart responses back into JS
+values. Inside a browser, binary values come back as `Blob` / `File`; in Node the
+same is true (Node 18+) unless your channel normalizes them.
+
+```ts
+import { clientFactory, FetchChannel } from '@jsyzqt/q-rpc';
+
+const client = new clientFactory(new FetchChannel('http://localhost:3000/rpc'), 'default');
+const rpc = client.load<any>();
+
+await rpc.add(1, 2);                       // -> 3, plain JSON
+
+const echoed = await rpc.echoBytes(new Blob([new Uint8Array([1, 2, 3])]));
+new Uint8Array(await echoed.arrayBuffer()); // -> [1, 2, 3]
+
+const made = await rpc.makeBytes();         // binary returned by the server
+```
+
+`FetchChannel` options:
+
+| option        | default          | description                                            |
+| ------------- | ---------------- | ------------------------------------------------------ |
+| `mode`        | `'auto'`         | `'auto'` \| `'json'` \| `'multipart'` request encoding |
+| `credentials` | `'same-origin'`  | fetch credentials mode                                 |
+| `headers`     | `{}`             | extra request headers                                  |
+| `fetch`       | global `fetch`   | inject a fetch implementation                          |
+
+## WebSocket transport
+
+For persistent connections, multiplexing and (optionally) automatic
+reconnection, use `WebSocketChannel` with `QrpcWsServer`. Binary data travels in
+both directions using a compact binary frame (no base64 overhead).
+
+Server (attaches to an existing HTTP server, or pass your own `WebSocketServer`
+via `wss`):
+
+```ts
+import http from 'http';
+import { qRPCServer, QrpcWsServer } from '@jsyzqt/q-rpc';
+
+const server = new qRPCServer(new MathService());
+const httpServer = http.createServer();
+
+new QrpcWsServer(server, { server: httpServer, path: '/rpc', createContext: (socket, req) => ({ req }) });
+
+httpServer.listen(3000);
+```
+
+Client:
+
+```ts
+import { clientFactory, WebSocketChannel } from '@jsyzqt/q-rpc';
+
+const channel = new WebSocketChannel('ws://localhost:3000/rpc', {
+    // Node 18 has no global WebSocket - pass the "ws" implementation.
+    // Modern browsers can omit this.
+    WebSocket: require('ws').WebSocket,
+    autoReconnect: true,        // keep the connection alive
+    reconnectInterval: 1000,    // ms between attempts
+    maxReconnectAttempts: Infinity,
+    requestTimeout: 0,          // 0 disables per-call timeout
+    binaryType: 'blob',         // 'blob' | 'arraybuffer' | 'uint8array'
+});
+
+const rpc = new clientFactory(channel, 'default').load<any>();
+```
+
+Auto-reconnect can also be toggled at runtime:
+
+```ts
+channel.setAutoReconnect(true);   // or false
+channel.getAutoReconnect();
+channel.close();                  // intentional disconnect
+```
+
+Semantics: all in-flight calls are rejected when the socket drops; auto-reconnect
+only keeps the connection ready for subsequent calls (calls are not replayed, so
+non-idempotent methods are never executed twice).
+
+## Server push
+
+Over WebSocket the server can invoke methods on the client (full duplex). Register
+a local service on the client with `expose`, then call it from the server:
+
+```ts
+// client
+const cf = new clientFactory(channel, 'default');
+cf.expose({
+    async notify(message: string) {
+        console.log('server pushed:', message);
+        return 'ack';
+    },
+});
+```
+
+```ts
+// server
+const wsTransport = new QrpcWsServer(server, { server: httpServer, path: '/rpc' });
+
+// to every connected client
+const results = await wsTransport.broadcast('notify', ['hello']);
+
+// to one connection
+const [connection] = wsTransport.getConnections();
+await connection.call('notify', ['direct']);
+```
+
+`QrpcConnection` also exposes `id`, `socket` and `context` (whatever
+`createContext` returned). Push is not available on the HTTP transport; calling
+`expose` on it throws, and `supportsServerPush` is `false`.
+
+## Error handling
+
+Uncaught errors thrown by a remote method are serialized and rethrown on the
+client, preserving `message` (plus `remoteErrorCode` / `remoteErrorMassage` when
+available).
+
+## Notes
+
+- `ClientChannel.AxoisChannel` is kept for backwards compatibility; it supports
+  multipart **requests** but cannot decode multipart responses. Use
+  `FetchChannel` when the server may return binary data.
+- `ClientChannel.dummyChannel` / `DummyProtocol` provide an in-memory channel for
+  testing or direct calls.
+
+## Development
+
+```bash
+npm run build   # tsc -> dist
+npm test        # src/test/{rpc,ws,transport}.test.ts
+```

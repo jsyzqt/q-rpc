@@ -1,0 +1,31 @@
+export declare const BINARY_PLACEHOLDER_PREFIX = "__qrpc_binary_data_id_";
+export interface QrpcBinaryItem {
+    id: string;
+    data: any;
+}
+/**
+ * Detect a value that carries raw binary data. Works both in browsers and Node:
+ * ArrayBuffer, any typed array / DataView / Node Buffer, Blob / File.
+ */
+export declare const isBinaryData: (value: any) => boolean;
+export declare const isBinaryPlaceholder: (value: any) => value is string;
+/**
+ * Deep-clone `input`, replacing every binary value with a string placeholder id
+ * and collecting the original binary data into `binaries`.
+ */
+export declare const extractBinary: (input: any) => {
+    payload: any;
+    binaries: QrpcBinaryItem[];
+};
+/**
+ * Deep-clone `payload`, replacing placeholder ids back with the binary values
+ * supplied in `binaries`. The binary values are kept as-is (Buffer stays Buffer,
+ * Blob stays Blob), so it works on both the server and the browser.
+ */
+export declare const restoreBinary: (payload: any, binaries: QrpcBinaryItem[] | Map<string, any>) => any;
+/**
+ * Normalize any supported binary value into a Blob so it can be appended to a
+ * (browser or Node 18+) FormData instance.
+ */
+export declare const toBlob: (data: any) => Blob;
+//# sourceMappingURL=binaryCodec.d.ts.map

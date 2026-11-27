@@ -1,0 +1,246 @@
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.WebSocketChannel = void 0;
+const wsFrame_1 = require("../utils/wsFrame");
+const serializationError_1 = require("../utils/serializationError");
+const WS_OPEN = 1;
+const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+/**
+ * WebSocket transport channel.
+ *
+ * All calls are multiplexed over a single socket and correlated by
+ * `rpcRequest.id`. Binary data travels in both directions via the scheme B frame
+ * codec ({@link encodeFrame} / {@link decodeFrame}).
+ *
+ * Auto-reconnect can be set at construction time or changed later with
+ * {@link setAutoReconnect}. In-flight calls are always rejected when the socket
+ * drops; the auto-reconnect behaviour only keeps the connection alive for
+ * subsequent calls.
+ */
+class WebSocketChannel {
+    constructor(url, options = {}) {
+        var _a, _b, _c, _d, _e, _f;
+        this.url = url;
+        this.type = 'websocket';
+        this.supportsServerPush = true;
+        this.pending = new Map();
+        this.closedByUser = false;
+        this.reconnectAttempts = 0;
+        this.autoReconnect = (_a = options.autoReconnect) !== null && _a !== void 0 ? _a : false;
+        this.reconnectInterval = (_b = options.reconnectInterval) !== null && _b !== void 0 ? _b : 1000;
+        this.maxReconnectAttempts = (_c = options.maxReconnectAttempts) !== null && _c !== void 0 ? _c : Infinity;
+        this.requestTimeout = (_d = options.requestTimeout) !== null && _d !== void 0 ? _d : 0;
+        this.binaryType = (_e = options.binaryType) !== null && _e !== void 0 ? _e : 'blob';
+        this.protocols = options.protocols;
+        this.callbacks = { onOpen: options.onOpen, onClose: options.onClose, onError: options.onError };
+        if (options.createSocket) {
+            this.socketFactory = options.createSocket;
+        }
+        else {
+            const Ctor = (_f = options.WebSocket) !== null && _f !== void 0 ? _f : (typeof WebSocket !== 'undefined' ? WebSocket : undefined);
+            if (!Ctor) {
+                throw new Error('WebSocketChannel requires a WebSocket implementation. In Node, pass options.WebSocket (e.g. from the "ws" package) or options.createSocket.');
+            }
+            this.socketFactory = (u, p) => new Ctor(u, p);
+        }
+    }
+    setAutoReconnect(enabled) {
+        this.autoReconnect = enabled;
+    }
+    getAutoReconnect() {
+        return this.autoReconnect;
+    }
+    /**
+     * Register the handler for server-initiated calls (push). The handler runs
+     * locally and its return value is sent back to the server.
+     */
+    onCall(handler) {
+        this.pushHandler = handler;
+    }
+    connect() {
+        this.closedByUser = false;
+        return this.ensureOpen();
+    }
+    async send(req) {
+        const message = { kind: 'call', id: req.id, request: req };
+        const frame = await (0, wsFrame_1.encodeFrame)(message);
+        await this.ensureOpen();
+        return new Promise((resolve, reject) => {
+            const call = { resolve, reject };
+            if (this.requestTimeout > 0) {
+                call.timer = setTimeout(() => {
+                    this.pending.delete(req.id);
+                    reject(new Error(`WebSocket RPC timeout after ${this.requestTimeout}ms.`));
+                }, this.requestTimeout);
+            }
+            this.pending.set(req.id, call);
+            try {
+                this.socket.send(frame);
+            }
+            catch (e) {
+                this.pending.delete(req.id);
+                if (call.timer) {
+                    clearTimeout(call.timer);
+                }
+                reject(e);
+            }
+        });
+    }
+    close(code, reason) {
+        this.closedByUser = true;
+        this.connecting = undefined;
+        if (this.socket) {
+            this.socket.close(code, reason);
+        }
+        this.rejectAll(new Error('WebSocket channel closed.'));
+    }
+    ensureOpen() {
+        if (this.socket && this.socket.readyState === WS_OPEN) {
+            return Promise.resolve();
+        }
+        if (this.connecting) {
+            return this.connecting;
+        }
+        this.connecting = this.connectWithRetry();
+        return this.connecting;
+    }
+    async connectWithRetry() {
+        try {
+            while (!this.closedByUser) {
+                try {
+                    await this.openOnce();
+                    this.reconnectAttempts = 0;
+                    return;
+                }
+                catch (e) {
+                    if (!this.autoReconnect || this.reconnectAttempts >= this.maxReconnectAttempts) {
+                        throw e;
+                    }
+                    this.reconnectAttempts++;
+                    await delay(this.reconnectInterval);
+                }
+            }
+            throw new Error('WebSocket channel closed.');
+        }
+        finally {
+            this.connecting = undefined;
+        }
+    }
+    openOnce() {
+        return new Promise((resolve, reject) => {
+            let settled = false;
+            const socket = this.socketFactory(this.url, this.protocols);
+            this.socket = socket;
+            try {
+                socket.binaryType = 'arraybuffer';
+            }
+            catch (e) {
+                // Ignore implementations that do not allow setting binaryType.
+            }
+            socket.onopen = () => {
+                var _a, _b;
+                settled = true;
+                (_b = (_a = this.callbacks).onOpen) === null || _b === void 0 ? void 0 : _b.call(_a);
+                resolve();
+            };
+            socket.onmessage = (event) => this.handleMessage(event === null || event === void 0 ? void 0 : event.data);
+            socket.onerror = (event) => {
+                var _a, _b;
+                (_b = (_a = this.callbacks).onError) === null || _b === void 0 ? void 0 : _b.call(_a, event);
+                if (!settled) {
+                    settled = true;
+                    reject(new Error(`WebSocket connection error: ${this.url}`));
+                }
+            };
+            socket.onclose = (event) => {
+                var _a, _b;
+                if (this.socket === socket) {
+                    this.socket = undefined;
+                }
+                (_b = (_a = this.callbacks).onClose) === null || _b === void 0 ? void 0 : _b.call(_a, event);
+                if (!settled) {
+                    settled = true;
+                    reject(new Error(`WebSocket connection closed before opening: ${this.url}`));
+                    return;
+                }
+                this.handleClose();
+            };
+        });
+    }
+    handleMessage(data) {
+        let message;
+        try {
+            message = (0, wsFrame_1.decodeFrame)(data, this.binaryType);
+        }
+        catch (e) {
+            return;
+        }
+        if (!message || typeof message !== 'object') {
+            return;
+        }
+        if (message.kind === 'result') {
+            const call = this.pending.get(message.id);
+            if (!call) {
+                return;
+            }
+            this.pending.delete(message.id);
+            if (call.timer) {
+                clearTimeout(call.timer);
+            }
+            call.resolve(message.response);
+            return;
+        }
+        if (message.kind === 'call') {
+            void this.handleIncomingCall(message.id, message.request);
+        }
+    }
+    async handleIncomingCall(id, request) {
+        let response;
+        if (!this.pushHandler) {
+            response = {
+                isErr: true,
+                errCode: 1,
+                errMsg: 'No server-push handler registered on this client.',
+            };
+        }
+        else {
+            try {
+                response = await this.pushHandler(request);
+            }
+            catch (e) {
+                response = {
+                    isErr: true,
+                    errCode: 1,
+                    errMsg: 'Error occours in server-push handler.',
+                    remoteThrowed: (0, serializationError_1.serializationError)(e),
+                };
+            }
+        }
+        try {
+            const frame = await (0, wsFrame_1.encodeFrame)({ kind: 'result', id, response });
+            if (this.socket && this.socket.readyState === WS_OPEN) {
+                this.socket.send(frame);
+            }
+        }
+        catch (e) {
+            // Socket gone; drop the result.
+        }
+    }
+    handleClose() {
+        this.rejectAll(new Error('WebSocket connection closed.'));
+        if (this.autoReconnect && !this.closedByUser) {
+            this.connecting = this.connectWithRetry().catch(() => undefined);
+        }
+    }
+    rejectAll(reason) {
+        for (const call of this.pending.values()) {
+            if (call.timer) {
+                clearTimeout(call.timer);
+            }
+            call.reject(reason);
+        }
+        this.pending.clear();
+    }
+}
+exports.WebSocketChannel = WebSocketChannel;
+//# sourceMappingURL=websocket.js.map

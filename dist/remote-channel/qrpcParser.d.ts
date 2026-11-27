@@ -1,12 +1,14 @@
 import bodyParser from 'body-parser';
-import asyncHandler from 'express-async-handler';
-import multer from 'multer';
-import { qRPCServer } from "../core";
-declare const multipartParser: multer.Multer;
+import type { RequestHandler } from 'express';
+import { qRPCServer } from '../remote';
 export declare class QrpcParser {
-    static rpcJson<T>(qrpcServer: qRPCServer<T>, bodyParserOptions?: bodyParser.OptionsJson): [ReturnType<typeof bodyParser>, ReturnType<typeof asyncHandler>];
-    static rpcMultipart<T>(qrpcServer: qRPCServer<T>): [ReturnType<typeof multipartParser.any>, ReturnType<typeof asyncHandler>];
+    /**
+     * Content-type aware middleware. Handles both `application/json` and
+     * `multipart/form-data` requests, and returns binary responses as multipart.
+     */
+    static rpc<T>(qrpcServer: qRPCServer<T>, bodyParserOptions?: bodyParser.OptionsJson): RequestHandler[];
+    static rpcJson<T>(qrpcServer: qRPCServer<T>, bodyParserOptions?: bodyParser.OptionsJson): RequestHandler[];
+    static rpcMultipart<T>(qrpcServer: qRPCServer<T>): RequestHandler[];
 }
 export declare const KK: () => void;
-export {};
 //# sourceMappingURL=qrpcParser.d.ts.map

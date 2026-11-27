@@ -1,29 +1,38 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.QrpcClientFactory = exports.Qrpclient = void 0;
+const remote_1 = require("./remote");
 const random_id_1 = require("./utils/random-id");
+const serializationError_1 = require("./utils/serializationError");
 class Qrpclient {
     constructor(rpcChannel) {
         this.rpcClientVersion = '0.1b';
         this.rpcChannel = rpcChannel;
     }
     async remoteCall(method, args, additionID) {
-        let reqData = {
+        const reqData = {
             mjRPCClient: this.rpcClientVersion,
             method: method,
             args: args,
             additionID: additionID,
             id: (0, random_id_1.getUniqueID)(),
-            // // @ts-ignore
-            // args2: true
         };
-        for (let i in args) {
-            if (typeof args[i] === 'function') {
-            }
+        let data;
+        try {
+            data = await this.rpcChannel.send(reqData);
         }
-        // try {
-        let data = await this.rpcChannel.send(reqData);
-        let result = {
+        catch (e) {
+            return {
+                isErr: true,
+                local: {
+                    isErr: true,
+                    errCode: 0,
+                    errMsg: (0, serializationError_1.serializationError)(e),
+                },
+                request: reqData,
+            };
+        }
+        const result = {
             isErr: false,
             local: {
                 isErr: false
@@ -31,116 +40,103 @@ class Qrpclient {
             remote: data,
             request: reqData,
         };
-        if (result.remote == undefined || result.remote.isErr == undefined || (result.remote.remoteReturned == undefined && result.remote.remoteThrowed == undefined)) {
+        if (data == undefined || typeof data.isErr !== 'boolean') {
             result.isErr = true;
             result.local.isErr = true;
             result.local.errCode = 1;
             result.local.errMsg = 'RPC return data format error.';
             return result;
         }
-        if (!result.remote.isErr) {
+        if (!data.isErr) {
             result.isErr = false;
-            result.data = result.remote.remoteReturned;
+            result.data = data.remoteReturned;
         }
         else {
             result.isErr = true;
-            result.data = result.remote.remoteThrowed;
+            result.data = data.remoteThrowed;
         }
         return result;
-        // }
-        // catch (e) {
-        //     return {
-        //         isErr: true,
-        //         local: {
-        //             isErr: true,
-        //             errCode: 0,
-        //             errMsg: JSON.stringify(e) //JSON.stringify(e, Object.getOwnPropertyNames(e))
-        //         },
-        //         request: reqData,
-        //     };
-        // }
     }
 }
 exports.Qrpclient = Qrpclient;
 class QrpcClientFactory {
     constructor(rpcChannel, additionID = 'default') {
         this.client = new Qrpclient(rpcChannel);
+        this.rpcChannel = rpcChannel;
         this.additionID = additionID;
+    }
+    /** The underlying transport (channel). */
+    get transport() {
+        return this.rpcChannel;
+    }
+    /** Whether the configured transport supports server push. */
+    get supportsServerPush() {
+        return this.rpcChannel.supportsServerPush === true;
+    }
+    /**
+     * Expose a local service object so the server can push calls to it. Only
+     * supported by bidirectional transports (WebSocket).
+     */
+    expose(service) {
+        const channel = this.rpcChannel;
+        if (typeof channel.onCall !== 'function') {
+            throw new Error('The configured transport does not support server push.');
+        }
+        const dispatcher = new remote_1.qRPCServer(service);
+        channel.onCall(async (request) => {
+            try {
+                dispatcher.checkRequestType(request);
+                return await dispatcher.parseMethod(request);
+            }
+            catch (e) {
+                return {
+                    isErr: true,
+                    errCode: 1,
+                    errMsg: 'Error occours when handling push call.',
+                    remoteThrowed: (0, serializationError_1.serializationError)(e),
+                };
+            }
+        });
     }
     load() {
         return new Proxy({}, {
             get: (target, props) => {
                 return async (...args) => {
-                    try {
-                        let res = await this.client.remoteCall(props.toString(), args, this.additionID);
-                        if (!res.isErr) {
-                            return res.data;
+                    const res = await this.client.remoteCall(props.toString(), args, this.additionID);
+                    if (!res.isErr) {
+                        return res.data;
+                    }
+                    else if (res.remote !== undefined && res.remote.isErr) {
+                        let remoteErr = new Error();
+                        if (res.remote.remoteThrowed) {
+                            try {
+                                remoteErr = Object.assign(new Error(), JSON.parse(res.remote.remoteThrowed));
+                                // @ts-ignore
+                                remoteErr.remoteThrowdError = remoteErr.message;
+                            }
+                            catch (e) {
+                                // @ts-ignore
+                                remoteErr.remoteThrowdError = res.remote.remoteThrowed;
+                            }
                         }
-                        else if (res.remote !== undefined && res.remote.isErr) {
-                            let remoteErr = new Error();
-                            if (res.remote.remoteThrowed) {
-                                try {
-                                    remoteErr = Object.assign(new Error(), JSON.parse(res.remote.remoteThrowed));
-                                    // @ts-ignore
-                                    remoteErr.remoteThrowdError = remoteErr.message;
-                                }
-                                catch (e) {
-                                    // @ts-ignore
-                                    remoteErr.remoteThrowdError = res.remote.remoteThrowed;
-                                }
-                                ;
-                            }
-                            // console.log('==========')
-                            // console.log(remoteErr.message)
-                            // console.log('===---====')
-                            if (res.remote.errMsg) {
-                                // @ts-ignore
-                                remoteErr.remoteErrorMassage = res.remote.errMsg;
-                            }
-                            if (res.remote.errCode) {
-                                // @ts-ignore
-                                remoteErr.remoteErrorCode = res.remote.errCode;
-                            }
-                            throw remoteErr;
-                            // if (res.remote.remoteThrowed) {
-                            //     // if (!res.remote.remoteThrowed) {
-                            //     //     throw new Error('Undefined remote thrown error.');
-                            //     // }
-                            //     let remoteErrorData = res.remote.remoteThrowed;
-                            //     try {
-                            //         remoteErrorData = Object.assign(new Error(), JSON.parse(remoteErrorData));
-                            //         // @ts-ignore
-                            //         remoteErrorData.remoteErrorCode = res.remote.errCode;
-                            //         // @ts-ignore
-                            //         remoteErrorData.remoteErrorMassage = res.remote.errMsg;
-                            //     } catch (e) { };
-                            //     throw remoteErrorData;
-                            //     // const parsedError =  Object.assign(new Error(), JSON.parse(res.remote.remoteThrowed)); //JSON.parse(res.remote.remoteThrowed);
-                            //     // throw parsedError;
-                            //     // if (typeof parsedError === 'string') {
-                            //     //     throw parsedError;
-                            //     // } else {
-                            //     //     const deserializedError = Object.assign(new Error(), JSON.parse(parsedError));
-                            //     //     throw deserializedError;
-                            //     // }
-                            // } else {
-                            //     throw new Error(res.remote.errMsg);
-                            // }
+                        if (res.remote.errMsg) {
+                            // @ts-ignore
+                            remoteErr.remoteErrorMassage = res.remote.errMsg;
+                        }
+                        if (res.remote.errCode) {
+                            // @ts-ignore
+                            remoteErr.remoteErrorCode = res.remote.errCode;
+                        }
+                        throw remoteErr;
+                    }
+                    else {
+                        if (res.local.errMsg) {
+                            const a = typeof res.local.errMsg === 'string' ? { errorMsg: res.local.errMsg } : JSON.parse(res.local.errMsg);
+                            throw Object.assign(new Error(), a);
                         }
                         else {
-                            // console.log(res.local.errMsg)
-                            // throw new Error(res.local.errMsg);
-                            if (res.local.errMsg) {
-                                const a = typeof res.local.errMsg === 'string' ? { errorMsg: res.local.errMsg } : JSON.parse(res.local.errMsg);
-                                throw Object.assign(new Error(), a);
-                            }
-                            else {
-                                throw new Error('unexpect error.');
-                            }
+                            throw new Error('unexpect error.');
                         }
-                    }
-                    catch (e) {
-                        throw e;
                     }
                 };
             }

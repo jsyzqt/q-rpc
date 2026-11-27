@@ -5,45 +5,105 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.KK = exports.QrpcParser = void 0;
 const body_parser_1 = __importDefault(require("body-parser"));
-// import * as http from "http";
 const express_async_handler_1 = __importDefault(require("express-async-handler"));
 const multer_1 = __importDefault(require("multer"));
 const serializationError_1 = require("../utils/serializationError");
-const binaryMiddware_1 = require("../utils/binaryMiddware");
-// type NextHandleFunction = (req: http.ClientRequest, res: http.ServerResponse, next: NextFunction) => void;
+const binaryCodec_1 = require("../utils/binaryCodec");
 const multipartParser = (0, multer_1.default)();
+const isMultipartRequest = (req) => {
+    var _a, _b;
+    const contentType = String((_b = (_a = req.headers) === null || _a === void 0 ? void 0 : _a['content-type']) !== null && _b !== void 0 ? _b : '');
+    return contentType.includes('multipart/form-data');
+};
+const errorResponse = (e) => ({
+    isErr: true,
+    errCode: 1,
+    errMsg: 'Error occours when checking input request data.',
+    remoteThrowed: (0, serializationError_1.serializationError)(e),
+});
+/**
+ * Serialize an rpc response. When the response carries binary data it is encoded
+ * as `multipart/form-data` (a `rpc-json` part plus one part per binary value);
+ * otherwise it is sent as plain JSON.
+ */
+const respond = async (res, rpcRes) => {
+    const { payload, binaries } = (0, binaryCodec_1.extractBinary)(rpcRes);
+    if (binaries.length === 0) {
+        res.json(payload);
+        return;
+    }
+    const form = new FormData();
+    for (const item of binaries) {
+        form.append(item.id, (0, binaryCodec_1.toBlob)(item.data), item.id);
+    }
+    form.append('rpc-json', JSON.stringify(payload));
+    const response = new Response(form);
+    res.setHeader('Content-Type', response.headers.get('content-type') || 'multipart/form-data');
+    const buffer = Buffer.from(await response.arrayBuffer());
+    res.end(buffer);
+};
+const runMethods = async (qrpcServer, req, res, rpcReq) => {
+    try {
+        qrpcServer.checkRequestType(rpcReq);
+        const re = await qrpcServer.parseMethod(rpcReq, req, res);
+        await respond(res, re);
+    }
+    catch (e) {
+        await respond(res, errorResponse(e));
+    }
+};
+const decodeRequest = (req) => {
+    if (isMultipartRequest(req)) {
+        const raw = JSON.parse(req.body['rpc-json']);
+        const binaries = (req.files || []).map(f => ({ id: f.fieldname, data: f.buffer }));
+        return (0, binaryCodec_1.restoreBinary)(raw, binaries);
+    }
+    return req.body;
+};
 class QrpcParser {
+    /**
+     * Content-type aware middleware. Handles both `application/json` and
+     * `multipart/form-data` requests, and returns binary responses as multipart.
+     */
+    static rpc(qrpcServer, bodyParserOptions) {
+        return [
+            multipartParser.any(),
+            body_parser_1.default.json(bodyParserOptions),
+            (0, express_async_handler_1.default)(async (req, res, next) => {
+                let rpcReq;
+                try {
+                    rpcReq = decodeRequest(req);
+                }
+                catch (e) {
+                    await respond(res, errorResponse(e));
+                    return;
+                }
+                await runMethods(qrpcServer, req, res, rpcReq);
+            }),
+        ];
+    }
     static rpcJson(qrpcServer, bodyParserOptions) {
         return [
             body_parser_1.default.json(bodyParserOptions),
             (0, express_async_handler_1.default)(async (req, res, next) => {
-                let re = await qrpcServer.parseMethod(req.body, req, res);
-                res.send(re);
-            })
+                await runMethods(qrpcServer, req, res, req.body);
+            }),
         ];
     }
     static rpcMultipart(qrpcServer) {
         return [
-            (0, multer_1.default)().any(),
+            multipartParser.any(),
             (0, express_async_handler_1.default)(async (req, res, next) => {
-                let rpcRequestData = JSON.parse(req.body['rpc-json']);
+                let rpcReq;
                 try {
-                    qrpcServer.checkRequestType(rpcRequestData);
-                    rpcRequestData = (0, binaryMiddware_1.revertBinary)(rpcRequestData, req.files);
-                    // console.log(rpcRequestData)
-                    let re = await qrpcServer.parseMethod(rpcRequestData, req, res);
-                    res.send(re);
+                    rpcReq = decodeRequest(req);
                 }
                 catch (e) {
-                    // console.log(serializationError(e))
-                    res.send({
-                        isErr: true,
-                        errCode: 1,
-                        errMsg: 'Error occours when checking input request data.',
-                        remoteThrowed: (0, serializationError_1.serializationError)(e)
-                    });
+                    await respond(res, errorResponse(e));
+                    return;
                 }
-            })
+                await runMethods(qrpcServer, req, res, rpcReq);
+            }),
         ];
     }
 }

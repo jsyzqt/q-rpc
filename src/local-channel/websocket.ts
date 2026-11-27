@@ -1,0 +1,313 @@
+import { QrpcClientTransport, QrpcMessage, QrpcPushHandler, rpcRequest, rpcResponse } from '../interfaces';
+import { encodeFrame, decodeFrame, WsBinaryType } from '../utils/wsFrame';
+import { serializationError } from '../utils/serializationError';
+
+const WS_OPEN = 1;
+
+/**
+ * Minimal structural type satisfied by both the browser `WebSocket` and the
+ * `ws` package client.
+ */
+export interface WebSocketLike {
+    readyState: number;
+    binaryType?: string;
+    send(data: any): void;
+    close(code?: number, reason?: string): void;
+    onopen: ((event: any) => void) | null;
+    onmessage: ((event: { data: any }) => void) | null;
+    onclose: ((event: any) => void) | null;
+    onerror: ((event: any) => void) | null;
+}
+
+export type WebSocketConstructor = new (url: string, protocols?: string | string[]) => WebSocketLike;
+
+export interface WebSocketChannelOptions {
+    /** Automatically reconnect after an unexpected close. Default: false. */
+    autoReconnect?: boolean;
+    /** Delay between reconnect attempts, in ms. Default: 1000. */
+    reconnectInterval?: number;
+    /** Max reconnect attempts before giving up. Default: Infinity. */
+    maxReconnectAttempts?: number;
+    /** Per-call timeout in ms; 0 (default) disables the timeout. */
+    requestTimeout?: number;
+    /** Type used to materialize incoming binary values. Default: 'blob'. */
+    binaryType?: WsBinaryType;
+    protocols?: string | string[];
+    /** WebSocket implementation, required in Node (e.g. the "ws" package). */
+    WebSocket?: WebSocketConstructor;
+    /** Full control over socket creation (e.g. to pass Node-only options). */
+    createSocket?: (url: string, protocols?: string | string[]) => WebSocketLike;
+    onOpen?: () => void;
+    onClose?: (event: any) => void;
+    onError?: (event: any) => void;
+}
+
+interface PendingCall {
+    resolve: (value: rpcResponse) => void;
+    reject: (reason?: any) => void;
+    timer?: ReturnType<typeof setTimeout>;
+}
+
+const delay = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+
+/**
+ * WebSocket transport channel.
+ *
+ * All calls are multiplexed over a single socket and correlated by
+ * `rpcRequest.id`. Binary data travels in both directions via the scheme B frame
+ * codec ({@link encodeFrame} / {@link decodeFrame}).
+ *
+ * Auto-reconnect can be set at construction time or changed later with
+ * {@link setAutoReconnect}. In-flight calls are always rejected when the socket
+ * drops; the auto-reconnect behaviour only keeps the connection alive for
+ * subsequent calls.
+ */
+export class WebSocketChannel implements QrpcClientTransport {
+    public readonly type = 'websocket' as const;
+    public readonly supportsServerPush = true;
+
+    private socket?: WebSocketLike;
+    private connecting?: Promise<void>;
+    private readonly pending = new Map<string, PendingCall>();
+    private closedByUser = false;
+    private reconnectAttempts = 0;
+    private pushHandler?: QrpcPushHandler;
+
+    private autoReconnect: boolean;
+    private readonly reconnectInterval: number;
+    private readonly maxReconnectAttempts: number;
+    private readonly requestTimeout: number;
+    private readonly binaryType: WsBinaryType;
+    private readonly protocols?: string | string[];
+    private readonly socketFactory: (url: string, protocols?: string | string[]) => WebSocketLike;
+    private readonly callbacks: Pick<WebSocketChannelOptions, 'onOpen' | 'onClose' | 'onError'>;
+
+    constructor(private readonly url: string, options: WebSocketChannelOptions = {}) {
+        this.autoReconnect = options.autoReconnect ?? false;
+        this.reconnectInterval = options.reconnectInterval ?? 1000;
+        this.maxReconnectAttempts = options.maxReconnectAttempts ?? Infinity;
+        this.requestTimeout = options.requestTimeout ?? 0;
+        this.binaryType = options.binaryType ?? 'blob';
+        this.protocols = options.protocols;
+        this.callbacks = { onOpen: options.onOpen, onClose: options.onClose, onError: options.onError };
+
+        if (options.createSocket) {
+            this.socketFactory = options.createSocket;
+        } else {
+            const Ctor = options.WebSocket ?? (typeof WebSocket !== 'undefined' ? (WebSocket as any) : undefined);
+            if (!Ctor) {
+                throw new Error('WebSocketChannel requires a WebSocket implementation. In Node, pass options.WebSocket (e.g. from the "ws" package) or options.createSocket.');
+            }
+            this.socketFactory = (u, p) => new Ctor(u, p);
+        }
+    }
+
+    public setAutoReconnect(enabled: boolean): void {
+        this.autoReconnect = enabled;
+    }
+
+    public getAutoReconnect(): boolean {
+        return this.autoReconnect;
+    }
+
+    /**
+     * Register the handler for server-initiated calls (push). The handler runs
+     * locally and its return value is sent back to the server.
+     */
+    public onCall(handler: QrpcPushHandler): void {
+        this.pushHandler = handler;
+    }
+
+    public connect(): Promise<void> {
+        this.closedByUser = false;
+        return this.ensureOpen();
+    }
+
+    public async send(req: rpcRequest): Promise<rpcResponse> {
+        const message: QrpcMessage = { kind: 'call', id: req.id, request: req };
+        const frame = await encodeFrame(message);
+        await this.ensureOpen();
+
+        return new Promise<rpcResponse>((resolve, reject) => {
+            const call: PendingCall = { resolve, reject };
+            if (this.requestTimeout > 0) {
+                call.timer = setTimeout(() => {
+                    this.pending.delete(req.id);
+                    reject(new Error(`WebSocket RPC timeout after ${this.requestTimeout}ms.`));
+                }, this.requestTimeout);
+            }
+            this.pending.set(req.id, call);
+
+            try {
+                this.socket!.send(frame);
+            } catch (e) {
+                this.pending.delete(req.id);
+                if (call.timer) {
+                    clearTimeout(call.timer);
+                }
+                reject(e);
+            }
+        });
+    }
+
+    public close(code?: number, reason?: string): void {
+        this.closedByUser = true;
+        this.connecting = undefined;
+        if (this.socket) {
+            this.socket.close(code, reason);
+        }
+        this.rejectAll(new Error('WebSocket channel closed.'));
+    }
+
+    private ensureOpen(): Promise<void> {
+        if (this.socket && this.socket.readyState === WS_OPEN) {
+            return Promise.resolve();
+        }
+        if (this.connecting) {
+            return this.connecting;
+        }
+        this.connecting = this.connectWithRetry();
+        return this.connecting;
+    }
+
+    private async connectWithRetry(): Promise<void> {
+        try {
+            while (!this.closedByUser) {
+                try {
+                    await this.openOnce();
+                    this.reconnectAttempts = 0;
+                    return;
+                } catch (e) {
+                    if (!this.autoReconnect || this.reconnectAttempts >= this.maxReconnectAttempts) {
+                        throw e;
+                    }
+                    this.reconnectAttempts++;
+                    await delay(this.reconnectInterval);
+                }
+            }
+            throw new Error('WebSocket channel closed.');
+        } finally {
+            this.connecting = undefined;
+        }
+    }
+
+    private openOnce(): Promise<void> {
+        return new Promise<void>((resolve, reject) => {
+            let settled = false;
+            const socket = this.socketFactory(this.url, this.protocols);
+            this.socket = socket;
+
+            try {
+                socket.binaryType = 'arraybuffer';
+            } catch (e) {
+                // Ignore implementations that do not allow setting binaryType.
+            }
+
+            socket.onopen = () => {
+                settled = true;
+                this.callbacks.onOpen?.();
+                resolve();
+            };
+
+            socket.onmessage = (event) => this.handleMessage(event?.data);
+
+            socket.onerror = (event) => {
+                this.callbacks.onError?.(event);
+                if (!settled) {
+                    settled = true;
+                    reject(new Error(`WebSocket connection error: ${this.url}`));
+                }
+            };
+
+            socket.onclose = (event) => {
+                if (this.socket === socket) {
+                    this.socket = undefined;
+                }
+                this.callbacks.onClose?.(event);
+                if (!settled) {
+                    settled = true;
+                    reject(new Error(`WebSocket connection closed before opening: ${this.url}`));
+                    return;
+                }
+                this.handleClose();
+            };
+        });
+    }
+
+    private handleMessage(data: any): void {
+        let message: QrpcMessage;
+        try {
+            message = decodeFrame(data, this.binaryType) as QrpcMessage;
+        } catch (e) {
+            return;
+        }
+        if (!message || typeof message !== 'object') {
+            return;
+        }
+
+        if (message.kind === 'result') {
+            const call = this.pending.get(message.id);
+            if (!call) {
+                return;
+            }
+            this.pending.delete(message.id);
+            if (call.timer) {
+                clearTimeout(call.timer);
+            }
+            call.resolve(message.response);
+            return;
+        }
+
+        if (message.kind === 'call') {
+            void this.handleIncomingCall(message.id, message.request);
+        }
+    }
+
+    private async handleIncomingCall(id: string, request: rpcRequest): Promise<void> {
+        let response: rpcResponse;
+        if (!this.pushHandler) {
+            response = {
+                isErr: true,
+                errCode: 1,
+                errMsg: 'No server-push handler registered on this client.',
+            };
+        } else {
+            try {
+                response = await this.pushHandler(request);
+            } catch (e) {
+                response = {
+                    isErr: true,
+                    errCode: 1,
+                    errMsg: 'Error occours in server-push handler.',
+                    remoteThrowed: serializationError(e),
+                };
+            }
+        }
+
+        try {
+            const frame = await encodeFrame({ kind: 'result', id, response } as QrpcMessage);
+            if (this.socket && this.socket.readyState === WS_OPEN) {
+                this.socket.send(frame);
+            }
+        } catch (e) {
+            // Socket gone; drop the result.
+        }
+    }
+
+    private handleClose(): void {
+        this.rejectAll(new Error('WebSocket connection closed.'));
+        if (this.autoReconnect && !this.closedByUser) {
+            this.connecting = this.connectWithRetry().catch(() => undefined);
+        }
+    }
+
+    private rejectAll(reason: any): void {
+        for (const call of this.pending.values()) {
+            if (call.timer) {
+                clearTimeout(call.timer);
+            }
+            call.reject(reason);
+        }
+        this.pending.clear();
+    }
+}

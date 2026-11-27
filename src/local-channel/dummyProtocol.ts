@@ -1,15 +1,17 @@
+import { QrpcChannel } from '../interfaces';
 
-import {QrpcChannel} from '../core';
+/**
+ * In-memory channel used for testing / direct calls. Binary values are passed
+ * through untouched because there is no serialization boundary.
+ */
+export class DummyProtocol implements QrpcChannel {
+    private cb: (data: any) => Promise<any>;
 
-
-export class DummyProtocol implements QrpcChannel{
-    private cb:(data:any)=>Promise<any>;
-
-    constructor(cb:(data:any)=>Promise<any>){
+    constructor(cb: (data: any) => Promise<any>) {
         this.cb = cb;
     }
 
-    async send(obj:any){
-        return await this.cb(JSON.parse(JSON.stringify(obj)));
+    async send(obj: any) {
+        return await this.cb(obj);
     }
 }

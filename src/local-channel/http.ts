@@ -1,61 +1,51 @@
-import { rpcRequest, rpcResponse } from '../interfaces';
+import { rpcRequest, rpcResponse, QrpcChannel, QrpcClientTransport } from '../interfaces';
 import axios from 'axios';
-// import FormData from 'form-data';
-import { QrpcChannel } from '../core';
 
-import { convertBinary } from '../utils/binaryMiddware';
+import { extractBinary, toBlob } from '../utils/binaryCodec';
 
 import { DummyProtocol } from './dummyProtocol';
-// import FormData from 'form-data';
-// import { Blob } from 'buffer';
 
-// axios.interceptors.request.use(request => {
-//     console.log('Starting Request', request.data)
-//     return request
-// })
+/**
+ * Legacy axios based channel. Supports JSON requests and multipart requests with
+ * binary arguments, but cannot decode multipart responses. Use {@link FetchChannel}
+ * when the server may return binary data.
+ */
+export class AxoisChannel implements QrpcClientTransport {
+    public readonly type = 'http' as const;
+    public readonly supportsServerPush = false;
 
-export class AxoisChannel implements QrpcChannel {
     constructor(private readonly remotePath: string, private readonly postMode: 'json' | 'multipart' = 'json', private readonly axiosOptions?: axios.AxiosRequestConfig) { }
 
     public async send(req: rpcRequest): Promise<rpcResponse> {
+        const { payload, binaries } = extractBinary(req);
+        delete payload.binary;
 
-        let request = convertBinary(req);
         if (this.postMode == 'multipart') {
-            // console.log(JSON.stringify(request))
-
-
             const form = new FormData();
 
-
-            if (request.binary) {
-
-                for (let b of request.binary) {
-                    // console.log(b.binData)
-                    // @ts-ignore
-                    // form.append('aaa', new Blob(['some content']));
-                    form.append(b.id, b.binData);
-                }
-                delete request.binary
+            for (const item of binaries) {
+                form.append(item.id, toBlob(item.data), item.id);
             }
-            form.append('rpc-json', JSON.stringify(request));
-            // console.log(JSON.stringify(request))
+            form.append('rpc-json', JSON.stringify(payload));
 
-            try {
-                let res = await axios.post(this.remotePath, form, this.axiosOptions);
-                console.log('res--------------')
-                // console.log(res)
-                return res.data;
-            } catch (e) {
-                // console.log(e)
-            }
-
-            return {} as any
-
-        } else {
-            let res = await axios.post(this.remotePath, request, { headers: { 'mjRPCClient': request.mjRPCClient }, withCredentials: true });
-            return res.data;
+            const res = await axios.post(this.remotePath, form, this.axiosOptions);
+            return this.parseResponse(res);
         }
 
+        const res = await axios.post(this.remotePath, payload, {
+            headers: { 'mjRPCClient': req.mjRPCClient },
+            withCredentials: true,
+            ...this.axiosOptions,
+        });
+        return this.parseResponse(res);
+    }
+
+    private parseResponse(res: axios.AxiosResponse): rpcResponse {
+        const contentType = String(res.headers?.['content-type'] ?? '');
+        if (contentType.includes('multipart/form-data')) {
+            throw new Error('AxoisChannel cannot decode multipart response bodies. Use FetchChannel to receive binary return values.');
+        }
+        return res.data as rpcResponse;
     }
 }
 
@@ -63,8 +53,6 @@ export class dummyChannel implements QrpcChannel {
     constructor(private readonly dummyProtocol: DummyProtocol) { }
 
     public async send(req: rpcRequest): Promise<rpcResponse> {
-        let request = convertBinary(req);
-        let res = await this.dummyProtocol.send(request);
-        return res;
+        return this.dummyProtocol.send(req);
     }
 }

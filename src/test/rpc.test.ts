@@ -1,0 +1,108 @@
+import assert from 'assert';
+import express from 'express';
+
+import { QrpcClientFactory } from '../local';
+import { qRPCServer } from '../remote';
+import { FetchChannel } from '../local-channel/fetch';
+import { QrpcParser } from '../remote-channel/qrpcParser';
+
+class TestService {
+    async echoNumber(n: number) {
+        return n;
+    }
+
+    async concat(a: string, b: string) {
+        return a + b;
+    }
+
+    async sum(values: number[]) {
+        return values.reduce((a, b) => a + b, 0);
+    }
+
+    async echoBinary(buf: any) {
+        return buf;
+    }
+
+    async makeBinary() {
+        return Buffer.from([1, 2, 3, 4]);
+    }
+
+    async nested(payload: any) {
+        return {
+            received: payload,
+            extra: Buffer.from([9, 9]),
+        };
+    }
+
+    async returnsUndefined() {
+        return undefined;
+    }
+
+    async boom() {
+        throw new Error('kaboom');
+    }
+}
+
+const toBytes = async (value: any): Promise<number[]> => {
+    if (value instanceof ArrayBuffer) {
+        return [...new Uint8Array(value)];
+    }
+    if (ArrayBuffer.isView(value)) {
+        return [...new Uint8Array(value as any)];
+    }
+    return [...new Uint8Array(await value.arrayBuffer())];
+};
+
+const main = async () => {
+    const app = express();
+    const server = new qRPCServer<TestService>(new TestService());
+    app.post('/rpc', QrpcParser.rpc(server));
+
+    const httpServer = app.listen(0);
+    await new Promise<void>(resolve => httpServer.once('listening', () => resolve()));
+    const port = (httpServer.address() as any).port;
+
+    const cf = new QrpcClientFactory(new FetchChannel(`http://127.0.0.1:${port}/rpc`), 'test');
+    const rpc: any = cf.load();
+
+    try {
+        assert.strictEqual(await rpc.echoNumber(42), 42, 'plain number');
+        assert.strictEqual(await rpc.concat('foo', 'bar'), 'foobar', 'plain strings');
+        assert.strictEqual(await rpc.sum([1, 2, 3, 4]), 10, 'array argument');
+        assert.strictEqual(await rpc.returnsUndefined(), undefined, 'undefined return');
+
+        const echoed = await rpc.echoBinary(Buffer.from([1, 2, 3]));
+        assert.deepStrictEqual(await toBytes(echoed), [1, 2, 3], 'binary in -> binary out');
+
+        const made = await rpc.makeBinary();
+        assert.deepStrictEqual(await toBytes(made), [1, 2, 3, 4], 'binary out only');
+
+        const nested = await rpc.nested({
+            name: 'demo',
+            file: new Blob([Buffer.from([5, 6, 7])]),
+            list: [new Blob([Buffer.from([8])])],
+        });
+        assert.strictEqual(nested.received.name, 'demo', 'nested plain value');
+        assert.deepStrictEqual(await toBytes(nested.received.file), [5, 6, 7], 'nested binary');
+        assert.deepStrictEqual(await toBytes(nested.received.list[0]), [8], 'binary inside array');
+        assert.deepStrictEqual(await toBytes(nested.extra), [9, 9], 'binary alongside object');
+
+        let threw = false;
+        try {
+            await rpc.boom();
+        } catch (e: any) {
+            threw = true;
+            assert.ok(String(e.message).includes('kaboom'), 'remote error message propagated');
+        }
+        assert.ok(threw, 'remote error should throw');
+
+        console.log('all rpc tests passed');
+    } finally {
+        httpServer.close();
+    }
+};
+
+main().catch(e => {
+    console.error(e);
+    process.exit(1);
+});

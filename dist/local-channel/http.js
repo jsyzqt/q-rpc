@@ -5,50 +5,46 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.dummyChannel = exports.AxoisChannel = void 0;
 const axios_1 = __importDefault(require("axios"));
-const binaryMiddware_1 = require("../utils/binaryMiddware");
-// import FormData from 'form-data';
-// import { Blob } from 'buffer';
-// axios.interceptors.request.use(request => {
-//     console.log('Starting Request', request.data)
-//     return request
-// })
+const binaryCodec_1 = require("../utils/binaryCodec");
+/**
+ * Legacy axios based channel. Supports JSON requests and multipart requests with
+ * binary arguments, but cannot decode multipart responses. Use {@link FetchChannel}
+ * when the server may return binary data.
+ */
 class AxoisChannel {
     constructor(remotePath, postMode = 'json', axiosOptions) {
         this.remotePath = remotePath;
         this.postMode = postMode;
         this.axiosOptions = axiosOptions;
+        this.type = 'http';
+        this.supportsServerPush = false;
     }
     async send(req) {
-        let request = (0, binaryMiddware_1.convertBinary)(req);
+        const { payload, binaries } = (0, binaryCodec_1.extractBinary)(req);
+        delete payload.binary;
         if (this.postMode == 'multipart') {
-            // console.log(JSON.stringify(request))
             const form = new FormData();
-            if (request.binary) {
-                for (let b of request.binary) {
-                    // console.log(b.binData)
-                    // @ts-ignore
-                    // form.append('aaa', new Blob(['some content']));
-                    form.append(b.id, b.binData);
-                }
-                delete request.binary;
+            for (const item of binaries) {
+                form.append(item.id, (0, binaryCodec_1.toBlob)(item.data), item.id);
             }
-            form.append('rpc-json', JSON.stringify(request));
-            // console.log(JSON.stringify(request))
-            try {
-                let res = await axios_1.default.post(this.remotePath, form, this.axiosOptions);
-                console.log('res--------------');
-                // console.log(res)
-                return res.data;
-            }
-            catch (e) {
-                // console.log(e)
-            }
-            return {};
+            form.append('rpc-json', JSON.stringify(payload));
+            const res = await axios_1.default.post(this.remotePath, form, this.axiosOptions);
+            return this.parseResponse(res);
         }
-        else {
-            let res = await axios_1.default.post(this.remotePath, request, { headers: { 'mjRPCClient': request.mjRPCClient }, withCredentials: true });
-            return res.data;
+        const res = await axios_1.default.post(this.remotePath, payload, {
+            headers: { 'mjRPCClient': req.mjRPCClient },
+            withCredentials: true,
+            ...this.axiosOptions,
+        });
+        return this.parseResponse(res);
+    }
+    parseResponse(res) {
+        var _a, _b;
+        const contentType = String((_b = (_a = res.headers) === null || _a === void 0 ? void 0 : _a['content-type']) !== null && _b !== void 0 ? _b : '');
+        if (contentType.includes('multipart/form-data')) {
+            throw new Error('AxoisChannel cannot decode multipart response bodies. Use FetchChannel to receive binary return values.');
         }
+        return res.data;
     }
 }
 exports.AxoisChannel = AxoisChannel;
@@ -57,9 +53,7 @@ class dummyChannel {
         this.dummyProtocol = dummyProtocol;
     }
     async send(req) {
-        let request = (0, binaryMiddware_1.convertBinary)(req);
-        let res = await this.dummyProtocol.send(request);
-        return res;
+        return this.dummyProtocol.send(req);
     }
 }
 exports.dummyChannel = dummyChannel;

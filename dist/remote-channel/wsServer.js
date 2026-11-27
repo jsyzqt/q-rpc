@@ -1,0 +1,181 @@
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.QrpcWsServer = void 0;
+const ws_1 = require("ws");
+const wsFrame_1 = require("../utils/wsFrame");
+const serializationError_1 = require("../utils/serializationError");
+const random_id_1 = require("../utils/random-id");
+const errorResponse = (e) => ({
+    isErr: true,
+    errCode: 1,
+    errMsg: 'Error occours when handling request data.',
+    remoteThrowed: (0, serializationError_1.serializationError)(e),
+});
+class WsConnection {
+    constructor(socket, pushTimeout) {
+        this.socket = socket;
+        this.pushTimeout = pushTimeout;
+        this.id = (0, random_id_1.getUniqueID)();
+        this.pending = new Map();
+    }
+    call(method, args = [], additionID = 'server') {
+        const id = `srv_${(0, random_id_1.getUniqueID)()}`;
+        const request = {
+            mjRPCClient: '0.1b',
+            method,
+            args,
+            additionID,
+            id,
+        };
+        return new Promise((resolve, reject) => {
+            const entry = { resolve, reject };
+            if (this.pushTimeout > 0) {
+                entry.timer = setTimeout(() => {
+                    this.pending.delete(id);
+                    reject(new Error(`Server push timeout after ${this.pushTimeout}ms.`));
+                }, this.pushTimeout);
+            }
+            this.pending.set(id, entry);
+            this.send({ kind: 'call', id, request }).then(() => { }, (e) => {
+                this.pending.delete(id);
+                if (entry.timer) {
+                    clearTimeout(entry.timer);
+                }
+                reject(e);
+            });
+        });
+    }
+    close(code, reason) {
+        this.socket.close(code, reason);
+    }
+    async sendResult(id, response) {
+        await this.send({ kind: 'result', id, response });
+    }
+    handleResult(id, response) {
+        const entry = this.pending.get(id);
+        if (!entry) {
+            return;
+        }
+        this.pending.delete(id);
+        if (entry.timer) {
+            clearTimeout(entry.timer);
+        }
+        entry.resolve(response);
+    }
+    rejectAll(reason) {
+        for (const entry of this.pending.values()) {
+            if (entry.timer) {
+                clearTimeout(entry.timer);
+            }
+            entry.reject(reason);
+        }
+        this.pending.clear();
+    }
+    async send(message) {
+        const frame = await (0, wsFrame_1.encodeFrame)(message);
+        this.socket.send(frame);
+    }
+}
+/**
+ * WebSocket endpoint for a {@link qRPCServer}. Reuses method dispatch and the
+ * scheme B frame codec, so JSON and binary payloads work in both directions, and
+ * the server can push calls to connected clients.
+ */
+class QrpcWsServer {
+    constructor(qrpcServer, options = {}) {
+        var _a, _b;
+        this.qrpcServer = qrpcServer;
+        this.type = 'websocket';
+        this.supportsServerPush = true;
+        this.connections = new Map();
+        this.createContext = options.createContext;
+        this.pushTimeout = (_a = options.pushTimeout) !== null && _a !== void 0 ? _a : 0;
+        if (options.wss) {
+            this.wss = options.wss;
+            this.ownsWss = false;
+        }
+        else {
+            this.wss = new ws_1.WebSocketServer({
+                server: options.server,
+                path: (_b = options.path) !== null && _b !== void 0 ? _b : '/rpc',
+                maxPayload: options.maxPayload,
+                perMessageDeflate: options.perMessageDeflate,
+            });
+            this.ownsWss = true;
+        }
+        this.wss.on('connection', (socket, req) => this.onConnection(socket, req));
+    }
+    get server() {
+        return this.wss;
+    }
+    getConnections() {
+        return [...this.connections.values()];
+    }
+    /** Push a call to a single connected client. */
+    call(connectionId, method, args = [], additionID) {
+        const connection = this.connections.get(connectionId);
+        if (!connection) {
+            return Promise.reject(new Error(`Unknown connection '${connectionId}'.`));
+        }
+        return connection.call(method, args, additionID);
+    }
+    /** Push a call to every connected client. Rejected pushes become error responses. */
+    async broadcast(method, args = [], additionID) {
+        const results = await Promise.allSettled([...this.connections.values()].map(connection => connection.call(method, args, additionID)));
+        return results.map(result => result.status === 'fulfilled' ? result.value : errorResponse(result.reason));
+    }
+    close(callback) {
+        for (const connection of this.connections.values()) {
+            connection.socket.close();
+        }
+        if (this.ownsWss) {
+            this.wss.close(callback);
+        }
+        else {
+            callback === null || callback === void 0 ? void 0 : callback();
+        }
+    }
+    onConnection(socket, req) {
+        var _a;
+        const connection = new WsConnection(socket, this.pushTimeout);
+        connection.context = (_a = this.createContext) === null || _a === void 0 ? void 0 : _a.call(this, socket, req, connection);
+        this.connections.set(connection.id, connection);
+        socket.on('message', (data) => {
+            void this.handleMessage(connection, data);
+        });
+        socket.on('close', () => {
+            this.connections.delete(connection.id);
+            connection.rejectAll(new Error('Connection closed.'));
+        });
+    }
+    async handleMessage(connection, data) {
+        let message;
+        try {
+            const bytes = await (0, wsFrame_1.toUint8Array)(data);
+            message = (0, wsFrame_1.decodeFrame)(bytes);
+        }
+        catch (e) {
+            return;
+        }
+        if (!message || typeof message !== 'object') {
+            return;
+        }
+        if (message.kind === 'result') {
+            connection.handleResult(message.id, message.response);
+            return;
+        }
+        if (message.kind === 'call') {
+            let response;
+            try {
+                this.qrpcServer.checkRequestType(message.request);
+                response = await this.qrpcServer.parseMethod(message.request, connection.context, connection);
+            }
+            catch (e) {
+                response = errorResponse(e);
+            }
+            await connection.sendResult(message.id, response);
+        }
+    }
+}
+exports.QrpcWsServer = QrpcWsServer;
+//# sourceMappingURL=wsServer.js.map

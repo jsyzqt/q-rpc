@@ -1,13 +1,20 @@
-import { rpcRequest, rpcResponse } from '../interfaces';
+import { rpcRequest, rpcResponse, QrpcChannel, QrpcClientTransport } from '../interfaces';
 import axios from 'axios';
-import { QrpcChannel } from '../core';
 import { DummyProtocol } from './dummyProtocol';
-export declare class AxoisChannel implements QrpcChannel {
+/**
+ * Legacy axios based channel. Supports JSON requests and multipart requests with
+ * binary arguments, but cannot decode multipart responses. Use {@link FetchChannel}
+ * when the server may return binary data.
+ */
+export declare class AxoisChannel implements QrpcClientTransport {
     private readonly remotePath;
     private readonly postMode;
     private readonly axiosOptions?;
+    readonly type: "http";
+    readonly supportsServerPush = false;
     constructor(remotePath: string, postMode?: 'json' | 'multipart', axiosOptions?: axios.AxiosRequestConfig | undefined);
     send(req: rpcRequest): Promise<rpcResponse>;
+    private parseResponse;
 }
 export declare class dummyChannel implements QrpcChannel {
     private readonly dummyProtocol;

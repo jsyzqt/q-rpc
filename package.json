@@ -4,7 +4,7 @@
     "description": "",
     "main": "dist/core.js",
     "scripts": {
-        "test": "echo \"Error: no test specified\"",
+        "test": "ts-node src/test/rpc.test.ts && ts-node src/test/ws.test.ts && ts-node src/test/transport.test.ts",
         "build": "npx tsc"
     },
     "repository": {

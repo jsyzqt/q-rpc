@@ -1,4 +1,4 @@
-import { rpcResponse, rpcRequest } from './core';
+import { rpcResponse, rpcRequest } from './interfaces';
 export declare class qRPCServer<T> {
     private readonly registerService;
     private readonly serviceMethods;

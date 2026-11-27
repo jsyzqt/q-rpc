@@ -40,7 +40,8 @@ class qRPCServer {
                 type: 'string'
             }
         ];
-        this.serviceMethods = Reflect.ownKeys(Object.getPrototypeOf(this.registerService));
+        this.serviceMethods = Reflect.ownKeys(Object.getPrototypeOf(this.registerService))
+            .filter(name => name !== 'constructor');
     }
     regSev() {
         return this.registerService;
