@@ -39,20 +39,66 @@ const isPlainObject = (value: any): boolean => {
     return proto === Object.prototype || proto === null;
 };
 
-const walkExtract = (value: any, binaries: QrpcBinaryItem[]): any => {
+// Objects we leave untouched: JSON already knows how to represent them, or their
+// internals are not enumerable. Map/Set are encoded explicitly below.
+const isPassthroughObject = (value: any): boolean => {
+    return value instanceof Date
+        || value instanceof RegExp
+        || value instanceof Error
+        || typeof value.toJSON === 'function';
+};
+
+const MAP_TAG = '__qrpc_encoded_map__';
+const SET_TAG = '__qrpc_encoded_set__';
+
+const walkExtract = (value: any, binaries: QrpcBinaryItem[], seen: WeakSet<object>): any => {
     if (isBinaryData(value)) {
         const id = `${BINARY_PLACEHOLDER_PREFIX}${getUniqueID()}`;
         binaries.push({ id, data: value });
         return id;
     }
     if (Array.isArray(value)) {
-        return value.map(v => walkExtract(v, binaries));
+        if (seen.has(value)) {
+            throw new Error('Cannot serialize a circular structure.');
+        }
+        seen.add(value);
+        const out = value.map(v => walkExtract(v, binaries, seen));
+        seen.delete(value);
+        return out;
     }
-    if (isPlainObject(value)) {
+    if (value instanceof Map) {
+        if (seen.has(value)) {
+            throw new Error('Cannot serialize a circular structure.');
+        }
+        seen.add(value);
+        const entries = [...value.entries()].map(([key, item]) => [
+            walkExtract(key, binaries, seen),
+            walkExtract(item, binaries, seen),
+        ]);
+        seen.delete(value);
+        return { [MAP_TAG]: entries };
+    }
+    if (value instanceof Set) {
+        if (seen.has(value)) {
+            throw new Error('Cannot serialize a circular structure.');
+        }
+        seen.add(value);
+        const values = [...value.values()].map(item => walkExtract(item, binaries, seen));
+        seen.delete(value);
+        return { [SET_TAG]: values };
+    }
+    // Recurse into any object with enumerable own properties (including class
+    // instances), so binary fields nested inside them are extracted too.
+    if (value !== null && typeof value === 'object' && !isPassthroughObject(value)) {
+        if (seen.has(value)) {
+            throw new Error('Cannot serialize a circular structure.');
+        }
+        seen.add(value);
         const out: Record<string, any> = {};
         for (const key of Object.keys(value)) {
-            out[key] = walkExtract(value[key], binaries);
+            out[key] = walkExtract(value[key], binaries, seen);
         }
+        seen.delete(value);
         return out;
     }
     return value;
@@ -60,11 +106,13 @@ const walkExtract = (value: any, binaries: QrpcBinaryItem[]): any => {
 
 /**
  * Deep-clone `input`, replacing every binary value with a string placeholder id
- * and collecting the original binary data into `binaries`.
+ * and collecting the original binary data into `binaries`. Works for arrays,
+ * plain objects and class instances (enumerable properties); circular structures
+ * are rejected with a clear error.
  */
 export const extractBinary = (input: any): { payload: any; binaries: QrpcBinaryItem[] } => {
     const binaries: QrpcBinaryItem[] = [];
-    const payload = walkExtract(input, binaries);
+    const payload = walkExtract(input, binaries, new WeakSet<object>());
     return { payload, binaries };
 };
 
@@ -89,8 +137,20 @@ const walkRestore = (value: any, binaries: Map<string, any>): any => {
         return value.map(v => walkRestore(v, binaries));
     }
     if (isPlainObject(value)) {
+        const keys = Object.keys(value);
+        if (keys.length === 1 && keys[0] === MAP_TAG) {
+            const entries = value[MAP_TAG] as any[];
+            return new Map(entries.map(([key, item]) => [
+                walkRestore(key, binaries),
+                walkRestore(item, binaries),
+            ]));
+        }
+        if (keys.length === 1 && keys[0] === SET_TAG) {
+            const values = value[SET_TAG] as any[];
+            return new Set(values.map(item => walkRestore(item, binaries)));
+        }
         const out: Record<string, any> = {};
-        for (const key of Object.keys(value)) {
+        for (const key of keys) {
             out[key] = walkRestore(value[key], binaries);
         }
         return out;

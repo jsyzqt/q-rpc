@@ -1,9 +1,11 @@
 import bodyParser from 'body-parser';
 import type { RequestHandler } from 'express';
+import type multer from 'multer';
 import { qRPCServer } from '../remote';
 import { QrpcServerTransport } from '../interfaces';
 export interface HttpServerTransportOptions {
     bodyParserOptions?: bodyParser.OptionsJson;
+    multerOptions?: multer.Options;
 }
 /**
  * Server transport backed by HTTP. Exposes Express middleware that must be

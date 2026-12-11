@@ -1,8 +1,33 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.qRPCServer = void 0;
+exports.qRPCServer = exports.getRpcContext = void 0;
 const serializationError_1 = require("./utils/serializationError");
 const typeCheck_1 = require("./utils/typeCheck");
+// Use AsyncLocalStorage where available (Node) so the per-call context is not
+// shared between concurrent invocations. Resolved lazily so browser bundles do
+// not try to include `async_hooks`.
+let rpcContextStorage;
+try {
+    const req = typeof require === 'function' ? require : undefined;
+    if (req) {
+        const { AsyncLocalStorage } = req('async_hooks');
+        const storage = new AsyncLocalStorage();
+        rpcContextStorage = {
+            run: (store, callback) => storage.run(store, callback),
+            getStore: () => storage.getStore(),
+        };
+    }
+}
+catch (e) {
+    rpcContextStorage = undefined;
+}
+/**
+ * Returns the transport context (`req`/`res`, WebSocket connection, ...) for the
+ * current call. Unlike the legacy `__innerRpcObjects` field this is safe to read
+ * after an `await` under concurrent calls (on Node).
+ */
+const getRpcContext = () => rpcContextStorage === null || rpcContextStorage === void 0 ? void 0 : rpcContextStorage.getStore();
+exports.getRpcContext = getRpcContext;
 // type VariableCheckListType = {
 //     name: string,
 //     type: 'string' | 'number' | 'array',
@@ -40,8 +65,30 @@ class qRPCServer {
                 type: 'string'
             }
         ];
-        this.serviceMethods = Reflect.ownKeys(Object.getPrototypeOf(this.registerService))
-            .filter(name => name !== 'constructor');
+        const proto = Object.getPrototypeOf(this.registerService);
+        this.serviceMethods = Reflect.ownKeys(proto)
+            .filter(name => name !== 'constructor')
+            .filter(name => {
+            const descriptor = Object.getOwnPropertyDescriptor(proto, name);
+            return !!descriptor && typeof descriptor.value === 'function';
+        });
+        this.installContextAccessor();
+    }
+    installContextAccessor() {
+        if (!rpcContextStorage) {
+            return;
+        }
+        const descriptor = Object.getOwnPropertyDescriptor(this.registerService, '__innerRpcObjects');
+        if (descriptor && descriptor.get === undefined) {
+            // An own data property already exists; do not clobber it.
+            return;
+        }
+        Object.defineProperty(this.registerService, '__innerRpcObjects', {
+            configurable: true,
+            enumerable: false,
+            get: () => { var _a; return (_a = rpcContextStorage === null || rpcContextStorage === void 0 ? void 0 : rpcContextStorage.getStore()) !== null && _a !== void 0 ? _a : []; },
+            set: () => { },
+        });
     }
     regSev() {
         return this.registerService;
@@ -115,12 +162,15 @@ class qRPCServer {
         for (let methodName of this.serviceMethods) {
             if (methodName === reqData.method) {
                 try {
-                    // let re = await Reflect.apply(this.registerService[methodName], { ...this.registerService, innerArgs: [...args] }, [...reqData.args]) as any
-                    // if(this.registerService.__injectRpcObjects){
-                    //     this.registerService.__injectRpcObjects([...args]);
-                    // }
-                    this.registerService.__innerRpcObjects = [...args];
-                    let re = await Reflect.apply(this.registerService[methodName], this.registerService, [...reqData.args]);
+                    const context = [...args];
+                    const invoke = async () => {
+                        // Legacy field; backed by AsyncLocalStorage on Node.
+                        this.registerService.__innerRpcObjects = context;
+                        return await Reflect.apply(this.registerService[methodName], this.registerService, [...reqData.args]);
+                    };
+                    const re = rpcContextStorage
+                        ? await rpcContextStorage.run(context, invoke)
+                        : await invoke();
                     return {
                         isErr: false,
                         remoteReturned: re

@@ -11,7 +11,9 @@ export declare const isBinaryData: (value: any) => boolean;
 export declare const isBinaryPlaceholder: (value: any) => value is string;
 /**
  * Deep-clone `input`, replacing every binary value with a string placeholder id
- * and collecting the original binary data into `binaries`.
+ * and collecting the original binary data into `binaries`. Works for arrays,
+ * plain objects and class instances (enumerable properties); circular structures
+ * are rejected with a clear error.
  */
 export declare const extractBinary: (input: any) => {
     payload: any;

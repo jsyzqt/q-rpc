@@ -4,7 +4,7 @@
     "description": "",
     "main": "dist/core.js",
     "scripts": {
-        "test": "ts-node src/test/rpc.test.ts && ts-node src/test/ws.test.ts && ts-node src/test/transport.test.ts",
+        "test": "ts-node src/test/rpc.test.ts && ts-node src/test/ws.test.ts && ts-node src/test/transport.test.ts && ts-node src/test/p0.test.ts",
         "build": "npx tsc"
     },
     "repository": {

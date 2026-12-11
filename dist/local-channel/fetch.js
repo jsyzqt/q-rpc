@@ -29,6 +29,9 @@ class FetchChannel {
         }
         const { payload, binaries } = (0, binaryCodec_1.extractBinary)(req);
         delete payload.binary;
+        if (this.mode === 'json' && binaries.length > 0) {
+            throw new Error('FetchChannel mode "json" cannot send binary payloads. Use mode "auto" or "multipart".');
+        }
         const useMultipart = this.mode === 'multipart' || (this.mode === 'auto' && binaries.length > 0);
         let res;
         if (useMultipart) {
@@ -69,7 +72,7 @@ class FetchChannel {
             });
             return (0, binaryCodec_1.restoreBinary)(payload, binaries);
         }
-        return (await res.json());
+        return (0, binaryCodec_1.restoreBinary)(await res.json(), []);
     }
 }
 exports.FetchChannel = FetchChannel;

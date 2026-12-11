@@ -44,7 +44,7 @@ class AxoisChannel {
         if (contentType.includes('multipart/form-data')) {
             throw new Error('AxoisChannel cannot decode multipart response bodies. Use FetchChannel to receive binary return values.');
         }
-        return res.data;
+        return (0, binaryCodec_1.restoreBinary)(res.data, []);
     }
 }
 exports.AxoisChannel = AxoisChannel;

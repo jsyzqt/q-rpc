@@ -9,7 +9,22 @@ const express_async_handler_1 = __importDefault(require("express-async-handler")
 const multer_1 = __importDefault(require("multer"));
 const serializationError_1 = require("../utils/serializationError");
 const binaryCodec_1 = require("../utils/binaryCodec");
-const multipartParser = (0, multer_1.default)();
+const DEFAULT_MULTER_LIMITS = {
+    fileSize: 50 * 1024 * 1024, // 50 MiB per file
+    files: 100,
+    fields: 100,
+    parts: 200,
+};
+const createMultipartParser = (options) => {
+    var _a;
+    return (0, multer_1.default)({
+        ...options,
+        limits: {
+            ...DEFAULT_MULTER_LIMITS,
+            ...((_a = options === null || options === void 0 ? void 0 : options.limits) !== null && _a !== void 0 ? _a : {}),
+        },
+    });
+};
 const isMultipartRequest = (req) => {
     var _a, _b;
     const contentType = String((_b = (_a = req.headers) === null || _a === void 0 ? void 0 : _a['content-type']) !== null && _b !== void 0 ? _b : '');
@@ -58,16 +73,18 @@ const decodeRequest = (req) => {
         const binaries = (req.files || []).map(f => ({ id: f.fieldname, data: f.buffer }));
         return (0, binaryCodec_1.restoreBinary)(raw, binaries);
     }
-    return req.body;
+    // JSON path: still run restoreBinary so encoded Map/Set (and any placeholders)
+    // are reconstructed even when no binary files are present.
+    return (0, binaryCodec_1.restoreBinary)(req.body, []);
 };
 class QrpcParser {
     /**
      * Content-type aware middleware. Handles both `application/json` and
      * `multipart/form-data` requests, and returns binary responses as multipart.
      */
-    static rpc(qrpcServer, bodyParserOptions) {
+    static rpc(qrpcServer, bodyParserOptions, multerOptions) {
         return [
-            multipartParser.any(),
+            createMultipartParser(multerOptions).any(),
             body_parser_1.default.json(bodyParserOptions),
             (0, express_async_handler_1.default)(async (req, res, next) => {
                 let rpcReq;
@@ -86,13 +103,21 @@ class QrpcParser {
         return [
             body_parser_1.default.json(bodyParserOptions),
             (0, express_async_handler_1.default)(async (req, res, next) => {
-                await runMethods(qrpcServer, req, res, req.body);
+                let rpcReq;
+                try {
+                    rpcReq = decodeRequest(req);
+                }
+                catch (e) {
+                    await respond(res, errorResponse(e));
+                    return;
+                }
+                await runMethods(qrpcServer, req, res, rpcReq);
             }),
         ];
     }
-    static rpcMultipart(qrpcServer) {
+    static rpcMultipart(qrpcServer, multerOptions) {
         return [
-            multipartParser.any(),
+            createMultipartParser(multerOptions).any(),
             (0, express_async_handler_1.default)(async (req, res, next) => {
                 let rpcReq;
                 try {

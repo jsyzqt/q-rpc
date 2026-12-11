@@ -1,7 +1,7 @@
 import { rpcRequest, rpcResponse, QrpcChannel, QrpcClientTransport } from '../interfaces';
 import axios from 'axios';
 
-import { extractBinary, toBlob } from '../utils/binaryCodec';
+import { extractBinary, restoreBinary, toBlob } from '../utils/binaryCodec';
 
 import { DummyProtocol } from './dummyProtocol';
 
@@ -45,7 +45,7 @@ export class AxoisChannel implements QrpcClientTransport {
         if (contentType.includes('multipart/form-data')) {
             throw new Error('AxoisChannel cannot decode multipart response bodies. Use FetchChannel to receive binary return values.');
         }
-        return res.data as rpcResponse;
+        return restoreBinary(res.data, []) as rpcResponse;
     }
 }
 

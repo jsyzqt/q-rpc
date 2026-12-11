@@ -49,6 +49,10 @@ export class FetchChannel implements QrpcClientTransport {
         const { payload, binaries } = extractBinary(req);
         delete payload.binary;
 
+        if (this.mode === 'json' && binaries.length > 0) {
+            throw new Error('FetchChannel mode "json" cannot send binary payloads. Use mode "auto" or "multipart".');
+        }
+
         const useMultipart = this.mode === 'multipart' || (this.mode === 'auto' && binaries.length > 0);
 
         let res: Response;
@@ -95,6 +99,6 @@ export class FetchChannel implements QrpcClientTransport {
             return restoreBinary(payload, binaries) as rpcResponse;
         }
 
-        return (await res.json()) as rpcResponse;
+        return restoreBinary(await res.json(), []) as rpcResponse;
     }
 }

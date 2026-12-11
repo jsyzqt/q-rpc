@@ -138,10 +138,29 @@ class QrpcWsServer {
     onConnection(socket, req) {
         var _a;
         const connection = new WsConnection(socket, this.pushTimeout);
-        connection.context = (_a = this.createContext) === null || _a === void 0 ? void 0 : _a.call(this, socket, req, connection);
+        try {
+            connection.context = (_a = this.createContext) === null || _a === void 0 ? void 0 : _a.call(this, socket, req, connection);
+        }
+        catch (e) {
+            // Context creation (e.g. auth) failed: refuse the connection instead
+            // of leaving an unhandled exception.
+            try {
+                socket.close(1011, 'context error');
+            }
+            catch (closeError) {
+                // ignore
+            }
+            return;
+        }
         this.connections.set(connection.id, connection);
         socket.on('message', (data) => {
-            void this.handleMessage(connection, data);
+            void this.handleMessage(connection, data).catch(() => {
+                // handleMessage already turns failures into responses; nothing to do.
+            });
+        });
+        socket.on('error', () => {
+            this.connections.delete(connection.id);
+            connection.rejectAll(new Error('Connection error.'));
         });
         socket.on('close', () => {
             this.connections.delete(connection.id);
@@ -155,6 +174,14 @@ class QrpcWsServer {
             message = (0, wsFrame_1.decodeFrame)(bytes);
         }
         catch (e) {
+            // Malformed frame: close the connection so the client fails fast
+            // (its pending calls are rejected) instead of waiting forever.
+            try {
+                connection.socket.close(1002, 'invalid frame');
+            }
+            catch (closeError) {
+                // ignore
+            }
             return;
         }
         if (!message || typeof message !== 'object') {
@@ -173,7 +200,12 @@ class QrpcWsServer {
             catch (e) {
                 response = errorResponse(e);
             }
-            await connection.sendResult(message.id, response);
+            try {
+                await connection.sendResult(message.id, response);
+            }
+            catch (e) {
+                // The socket is probably gone; drop the response.
+            }
         }
     }
 }

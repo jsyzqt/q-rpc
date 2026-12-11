@@ -24,7 +24,7 @@ export interface WebSocketChannelOptions {
     reconnectInterval?: number;
     /** Max reconnect attempts before giving up. Default: Infinity. */
     maxReconnectAttempts?: number;
-    /** Per-call timeout in ms; 0 (default) disables the timeout. */
+    /** Per-call timeout in ms (covers connect + send + response). Default: 30000; 0 disables it. */
     requestTimeout?: number;
     /** Type used to materialize incoming binary values. Default: 'blob'. */
     binaryType?: WsBinaryType;

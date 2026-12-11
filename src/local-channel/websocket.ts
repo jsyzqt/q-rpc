@@ -28,7 +28,7 @@ export interface WebSocketChannelOptions {
     reconnectInterval?: number;
     /** Max reconnect attempts before giving up. Default: Infinity. */
     maxReconnectAttempts?: number;
-    /** Per-call timeout in ms; 0 (default) disables the timeout. */
+    /** Per-call timeout in ms (covers connect + send + response). Default: 30000; 0 disables it. */
     requestTimeout?: number;
     /** Type used to materialize incoming binary values. Default: 'blob'. */
     binaryType?: WsBinaryType;
@@ -48,7 +48,12 @@ interface PendingCall {
     timer?: ReturnType<typeof setTimeout>;
 }
 
-const delay = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+const delay = (ms: number) => new Promise<void>(resolve => {
+    const timer = setTimeout(resolve, ms);
+    if (typeof (timer as any).unref === 'function') {
+        (timer as any).unref();
+    }
+});
 
 /**
  * WebSocket transport channel.
@@ -86,7 +91,7 @@ export class WebSocketChannel implements QrpcClientTransport {
         this.autoReconnect = options.autoReconnect ?? false;
         this.reconnectInterval = options.reconnectInterval ?? 1000;
         this.maxReconnectAttempts = options.maxReconnectAttempts ?? Infinity;
-        this.requestTimeout = options.requestTimeout ?? 0;
+        this.requestTimeout = options.requestTimeout ?? 30000;
         this.binaryType = options.binaryType ?? 'blob';
         this.protocols = options.protocols;
         this.callbacks = { onOpen: options.onOpen, onClose: options.onClose, onError: options.onError };
@@ -126,27 +131,46 @@ export class WebSocketChannel implements QrpcClientTransport {
     public async send(req: rpcRequest): Promise<rpcResponse> {
         const message: QrpcMessage = { kind: 'call', id: req.id, request: req };
         const frame = await encodeFrame(message);
-        await this.ensureOpen();
 
         return new Promise<rpcResponse>((resolve, reject) => {
             const call: PendingCall = { resolve, reject };
             if (this.requestTimeout > 0) {
                 call.timer = setTimeout(() => {
-                    this.pending.delete(req.id);
-                    reject(new Error(`WebSocket RPC timeout after ${this.requestTimeout}ms.`));
+                    if (this.pending.get(req.id) === call) {
+                        this.pending.delete(req.id);
+                        reject(new Error(`WebSocket RPC timeout after ${this.requestTimeout}ms.`));
+                    }
                 }, this.requestTimeout);
             }
             this.pending.set(req.id, call);
 
-            try {
-                this.socket!.send(frame);
-            } catch (e) {
-                this.pending.delete(req.id);
-                if (call.timer) {
-                    clearTimeout(call.timer);
-                }
-                reject(e);
-            }
+            // The timeout above also covers connecting/reconnecting, so a stuck
+            // connection can never leave the caller waiting forever.
+            this.ensureOpen().then(
+                () => {
+                    if (this.pending.get(req.id) !== call) {
+                        return;
+                    }
+                    try {
+                        this.socket!.send(frame);
+                    } catch (e) {
+                        this.pending.delete(req.id);
+                        if (call.timer) {
+                            clearTimeout(call.timer);
+                        }
+                        reject(e);
+                    }
+                },
+                e => {
+                    if (this.pending.get(req.id) === call) {
+                        this.pending.delete(req.id);
+                        if (call.timer) {
+                            clearTimeout(call.timer);
+                        }
+                        reject(e);
+                    }
+                },
+            );
         });
     }
 
@@ -220,7 +244,8 @@ export class WebSocketChannel implements QrpcClientTransport {
             };
 
             socket.onclose = (event) => {
-                if (this.socket === socket) {
+                const isCurrent = this.socket === socket;
+                if (isCurrent) {
                     this.socket = undefined;
                 }
                 this.callbacks.onClose?.(event);
@@ -229,7 +254,12 @@ export class WebSocketChannel implements QrpcClientTransport {
                     reject(new Error(`WebSocket connection closed before opening: ${this.url}`));
                     return;
                 }
-                this.handleClose();
+                // Ignore close events from sockets that a reconnect already
+                // replaced; otherwise they would reject the new connection's
+                // in-flight calls and trigger a redundant reconnect.
+                if (isCurrent) {
+                    this.handleClose();
+                }
             };
         });
     }
@@ -239,6 +269,13 @@ export class WebSocketChannel implements QrpcClientTransport {
         try {
             message = decodeFrame(data, this.binaryType) as QrpcMessage;
         } catch (e) {
+            // Protocol corruption: fail fast so pending calls are rejected instead
+            // of hanging until the request timeout.
+            try {
+                this.socket?.close(1002, 'invalid frame');
+            } catch (closeError) {
+                // ignore
+            }
             return;
         }
         if (!message || typeof message !== 'object') {

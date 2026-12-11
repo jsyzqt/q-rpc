@@ -99,10 +99,25 @@ class QrpcClientFactory {
         });
     }
     load() {
+        const methodCache = new Map();
+        // These properties are touched implicitly by `await`, `console.log` and
+        // `JSON.stringify`. Treating them as RPC methods would trigger bogus
+        // remote calls, so they must stay undefined.
+        const reserved = new Set([
+            'then', 'catch', 'finally', 'toJSON', 'inspect',
+            'constructor', 'prototype', '__proto__', 'toString', 'valueOf',
+        ]);
         return new Proxy({}, {
             get: (target, props) => {
-                return async (...args) => {
-                    const res = await this.client.remoteCall(props.toString(), args, this.additionID);
+                if (typeof props !== 'string' || reserved.has(props)) {
+                    return undefined;
+                }
+                const cached = methodCache.get(props);
+                if (cached) {
+                    return cached;
+                }
+                const method = async (...args) => {
+                    const res = await this.client.remoteCall(props, args, this.additionID);
                     if (!res.isErr) {
                         return res.data;
                     }
@@ -139,6 +154,8 @@ class QrpcClientFactory {
                         }
                     }
                 };
+                methodCache.set(props, method);
+                return method;
             }
         });
     }

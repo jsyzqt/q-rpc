@@ -4,7 +4,12 @@ exports.WebSocketChannel = void 0;
 const wsFrame_1 = require("../utils/wsFrame");
 const serializationError_1 = require("../utils/serializationError");
 const WS_OPEN = 1;
-const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+const delay = (ms) => new Promise(resolve => {
+    const timer = setTimeout(resolve, ms);
+    if (typeof timer.unref === 'function') {
+        timer.unref();
+    }
+});
 /**
  * WebSocket transport channel.
  *
@@ -29,7 +34,7 @@ class WebSocketChannel {
         this.autoReconnect = (_a = options.autoReconnect) !== null && _a !== void 0 ? _a : false;
         this.reconnectInterval = (_b = options.reconnectInterval) !== null && _b !== void 0 ? _b : 1000;
         this.maxReconnectAttempts = (_c = options.maxReconnectAttempts) !== null && _c !== void 0 ? _c : Infinity;
-        this.requestTimeout = (_d = options.requestTimeout) !== null && _d !== void 0 ? _d : 0;
+        this.requestTimeout = (_d = options.requestTimeout) !== null && _d !== void 0 ? _d : 30000;
         this.binaryType = (_e = options.binaryType) !== null && _e !== void 0 ? _e : 'blob';
         this.protocols = options.protocols;
         this.callbacks = { onOpen: options.onOpen, onClose: options.onClose, onError: options.onError };
@@ -64,26 +69,42 @@ class WebSocketChannel {
     async send(req) {
         const message = { kind: 'call', id: req.id, request: req };
         const frame = await (0, wsFrame_1.encodeFrame)(message);
-        await this.ensureOpen();
         return new Promise((resolve, reject) => {
             const call = { resolve, reject };
             if (this.requestTimeout > 0) {
                 call.timer = setTimeout(() => {
-                    this.pending.delete(req.id);
-                    reject(new Error(`WebSocket RPC timeout after ${this.requestTimeout}ms.`));
+                    if (this.pending.get(req.id) === call) {
+                        this.pending.delete(req.id);
+                        reject(new Error(`WebSocket RPC timeout after ${this.requestTimeout}ms.`));
+                    }
                 }, this.requestTimeout);
             }
             this.pending.set(req.id, call);
-            try {
-                this.socket.send(frame);
-            }
-            catch (e) {
-                this.pending.delete(req.id);
-                if (call.timer) {
-                    clearTimeout(call.timer);
+            // The timeout above also covers connecting/reconnecting, so a stuck
+            // connection can never leave the caller waiting forever.
+            this.ensureOpen().then(() => {
+                if (this.pending.get(req.id) !== call) {
+                    return;
                 }
-                reject(e);
-            }
+                try {
+                    this.socket.send(frame);
+                }
+                catch (e) {
+                    this.pending.delete(req.id);
+                    if (call.timer) {
+                        clearTimeout(call.timer);
+                    }
+                    reject(e);
+                }
+            }, e => {
+                if (this.pending.get(req.id) === call) {
+                    this.pending.delete(req.id);
+                    if (call.timer) {
+                        clearTimeout(call.timer);
+                    }
+                    reject(e);
+                }
+            });
         });
     }
     close(code, reason) {
@@ -154,7 +175,8 @@ class WebSocketChannel {
             };
             socket.onclose = (event) => {
                 var _a, _b;
-                if (this.socket === socket) {
+                const isCurrent = this.socket === socket;
+                if (isCurrent) {
                     this.socket = undefined;
                 }
                 (_b = (_a = this.callbacks).onClose) === null || _b === void 0 ? void 0 : _b.call(_a, event);
@@ -163,16 +185,30 @@ class WebSocketChannel {
                     reject(new Error(`WebSocket connection closed before opening: ${this.url}`));
                     return;
                 }
-                this.handleClose();
+                // Ignore close events from sockets that a reconnect already
+                // replaced; otherwise they would reject the new connection's
+                // in-flight calls and trigger a redundant reconnect.
+                if (isCurrent) {
+                    this.handleClose();
+                }
             };
         });
     }
     handleMessage(data) {
+        var _a;
         let message;
         try {
             message = (0, wsFrame_1.decodeFrame)(data, this.binaryType);
         }
         catch (e) {
+            // Protocol corruption: fail fast so pending calls are rejected instead
+            // of hanging until the request timeout.
+            try {
+                (_a = this.socket) === null || _a === void 0 ? void 0 : _a.close(1002, 'invalid frame');
+            }
+            catch (closeError) {
+                // ignore
+            }
             return;
         }
         if (!message || typeof message !== 'object') {
