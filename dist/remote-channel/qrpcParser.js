@@ -42,6 +42,12 @@ const errorResponse = (e) => ({
  * otherwise it is sent as plain JSON.
  */
 const respond = async (res, rpcRes) => {
+    var _a;
+    if (rpcRes.isErr && !res.headersSent) {
+        // Keep the HTTP 200 convention for RPC-level errors, but expose a header
+        // so gateways/monitoring can detect them.
+        res.setHeader('X-Qrpc-Error', String((_a = rpcRes.errCode) !== null && _a !== void 0 ? _a : 1));
+    }
     const { payload, binaries } = (0, binaryCodec_1.extractBinary)(rpcRes);
     if (binaries.length === 0) {
         res.json(payload);

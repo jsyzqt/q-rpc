@@ -6,6 +6,12 @@ import { encodeFrame, decodeFrame, toUint8Array } from '../utils/wsFrame';
 import { serializationError } from '../utils/serializationError';
 import { getUniqueID } from '../utils/random-id';
 
+export interface QrpcWsVerifyInfo {
+    origin: string | undefined;
+    secure: boolean;
+    req: IncomingMessage;
+}
+
 export interface QrpcWsServerOptions {
     /** Attach the internal WebSocketServer to an existing HTTP(S) server. */
     server?: HttpServer;
@@ -15,6 +21,10 @@ export interface QrpcWsServerOptions {
     path?: string;
     maxPayload?: number;
     perMessageDeflate?: boolean;
+    /** Restrict allowed Origin header values. '*' allows any origin. */
+    allowedOrigins?: string[] | RegExp | ((origin: string | undefined) => boolean);
+    /** Additional handshake check (return false to reject the connection). */
+    verifyClient?: (info: QrpcWsVerifyInfo) => boolean;
     /** Runs connection context creation, e.g. for auth. */
     createContext?: (socket: WebSocket, req: IncomingMessage, connection: QrpcConnection) => any;
     /** Timeout for server-initiated push calls, in ms (0 = disabled). Default 0. */
@@ -136,10 +146,14 @@ export class QrpcWsServer<T> implements QrpcServerTransport<T> {
     private readonly ownsWss: boolean;
     private readonly connections = new Map<string, WsConnection>();
     private readonly createContext?: QrpcWsServerOptions['createContext'];
+    private readonly verifyClient?: QrpcWsServerOptions['verifyClient'];
+    private readonly allowedOrigins?: QrpcWsServerOptions['allowedOrigins'];
     private readonly pushTimeout: number;
 
     constructor(private readonly qrpcServer: qRPCServer<T>, options: QrpcWsServerOptions = {}) {
         this.createContext = options.createContext;
+        this.verifyClient = options.verifyClient;
+        this.allowedOrigins = options.allowedOrigins;
         this.pushTimeout = options.pushTimeout ?? 0;
 
         if (options.wss) {
@@ -151,11 +165,43 @@ export class QrpcWsServer<T> implements QrpcServerTransport<T> {
                 path: options.path ?? '/rpc',
                 maxPayload: options.maxPayload,
                 perMessageDeflate: options.perMessageDeflate,
+                verifyClient: (info: any) => this.verifyHandshake({
+                    origin: info.origin,
+                    secure: info.secure,
+                    req: info.req,
+                }),
             });
             this.ownsWss = true;
         }
 
         this.wss.on('connection', (socket: WebSocket, req: IncomingMessage) => this.onConnection(socket, req));
+    }
+
+    private verifyHandshake(info: QrpcWsVerifyInfo): boolean {
+        if (!this.isOriginAllowed(info.origin)) {
+            return false;
+        }
+        if (this.verifyClient && !this.verifyClient(info)) {
+            return false;
+        }
+        return true;
+    }
+
+    private isOriginAllowed(origin: string | undefined): boolean {
+        const allowed = this.allowedOrigins;
+        if (!allowed) {
+            return true;
+        }
+        if (typeof allowed === 'function') {
+            return allowed(origin);
+        }
+        if (allowed instanceof RegExp) {
+            return typeof origin === 'string' && allowed.test(origin);
+        }
+        if (allowed.includes('*')) {
+            return true;
+        }
+        return typeof origin === 'string' && allowed.includes(origin);
     }
 
     public get server(): WebSocketServer {
@@ -195,6 +241,21 @@ export class QrpcWsServer<T> implements QrpcServerTransport<T> {
     }
 
     private onConnection(socket: WebSocket, req: IncomingMessage): void {
+        // Fallback check for reused WebSocketServers where `verifyClient` could
+        // not be injected during construction.
+        if (!this.verifyHandshake({
+            origin: req.headers.origin,
+            secure: !!(req.socket as any).encrypted,
+            req,
+        })) {
+            try {
+                socket.close(1008, 'origin not allowed');
+            } catch (closeError) {
+                // ignore
+            }
+            return;
+        }
+
         const connection = new WsConnection(socket, this.pushTimeout);
 
         try {

@@ -58,7 +58,7 @@ const main = async () => {
     const channel = new WebSocketChannel(url, { WebSocket: WebSocket as any, binaryType: 'uint8array' });
     const cf = new QrpcClientFactory(channel, 'test');
     const clientService = new ClientService();
-    cf.expose(clientService);
+    cf.expose(clientService, { methods: ['notify', 'echoBytes'] });
     const rpc: any = cf.load();
 
     try {
@@ -78,6 +78,10 @@ const main = async () => {
 
         const binary = await wsServer.broadcast('echoBytes', [Buffer.from([1, 2, 3])]);
         assert.deepStrictEqual(await toBytes(binary[0].remoteReturned), [1, 2, 3], 'binary push both ways');
+
+        const forbidden = await wsServer.broadcast('forbiddenMethod', []);
+        assert.strictEqual(forbidden[0].isErr, true, 'disallowed push rejected');
+        assert.strictEqual(forbidden[0].errCode, 403, 'disallowed push code');
 
         await assert.rejects(() => wsServer.call('missing', 'notify', ['x']), /Unknown connection/, 'unknown connection rejects');
 

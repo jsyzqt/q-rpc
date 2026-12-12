@@ -75,14 +75,37 @@ export class qRPCServer<T> {
             ];
 
     constructor(private readonly registerService: any) {
-        const proto = Object.getPrototypeOf(this.registerService);
-        this.serviceMethods = Reflect.ownKeys(proto)
-            .filter(name => name !== 'constructor')
-            .filter(name => {
-                const descriptor = Object.getOwnPropertyDescriptor(proto, name);
-                return !!descriptor && typeof descriptor.value === 'function';
-            });
+        this.serviceMethods = this.collectMethods();
         this.installContextAccessor();
+    }
+
+    private collectMethods(): PropertyKey[] {
+        const methods = new Set<PropertyKey>();
+
+        // Walk the prototype chain so inherited methods are exposed too.
+        let proto = Object.getPrototypeOf(this.registerService);
+        while (proto && proto !== Object.prototype) {
+            for (const name of Reflect.ownKeys(proto)) {
+                if (name === 'constructor') {
+                    continue;
+                }
+                const descriptor = Object.getOwnPropertyDescriptor(proto, name);
+                if (descriptor && typeof descriptor.value === 'function') {
+                    methods.add(name);
+                }
+            }
+            proto = Object.getPrototypeOf(proto);
+        }
+
+        // Support plain-object services and instance-level arrow functions.
+        for (const name of Object.keys(this.registerService)) {
+            const descriptor = Object.getOwnPropertyDescriptor(this.registerService, name);
+            if (descriptor && typeof descriptor.value === 'function') {
+                methods.add(name);
+            }
+        }
+
+        return [...methods];
     }
 
     private installContextAccessor(): void {

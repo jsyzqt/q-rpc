@@ -34,6 +34,16 @@ const isPlainObject = (value) => {
     const proto = Object.getPrototypeOf(value);
     return proto === Object.prototype || proto === null;
 };
+// Assign an own property without triggering the `__proto__` accessor, which
+// prevents prototype pollution from client-controlled keys.
+const assignOwn = (target, key, value) => {
+    Object.defineProperty(target, key, {
+        value,
+        enumerable: true,
+        configurable: true,
+        writable: true,
+    });
+};
 // Objects we leave untouched: JSON already knows how to represent them, or their
 // internals are not enumerable. Map/Set are encoded explicitly below.
 const isPassthroughObject = (value) => {
@@ -89,7 +99,7 @@ const walkExtract = (value, binaries, seen) => {
         seen.add(value);
         const out = {};
         for (const key of Object.keys(value)) {
-            out[key] = walkExtract(value[key], binaries, seen);
+            assignOwn(out, key, walkExtract(value[key], binaries, seen));
         }
         seen.delete(value);
         return out;
@@ -142,7 +152,7 @@ const walkRestore = (value, binaries) => {
         }
         const out = {};
         for (const key of keys) {
-            out[key] = walkRestore(value[key], binaries);
+            assignOwn(out, key, walkRestore(value[key], binaries));
         }
         return out;
     }

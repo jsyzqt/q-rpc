@@ -18,7 +18,6 @@ export class AxoisChannel implements QrpcClientTransport {
 
     public async send(req: rpcRequest): Promise<rpcResponse> {
         const { payload, binaries } = extractBinary(req);
-        delete payload.binary;
 
         if (this.postMode == 'multipart') {
             const form = new FormData();

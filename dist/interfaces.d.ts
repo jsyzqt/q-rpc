@@ -11,10 +11,6 @@ export interface rpcRequest {
     args: any[];
     additionID: string;
     id: string;
-    binary?: {
-        id: string;
-        binData: Blob;
-    }[];
 }
 export interface rpcLocal {
     isErr: boolean;

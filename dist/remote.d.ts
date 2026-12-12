@@ -10,6 +10,7 @@ export declare class qRPCServer<T> {
     private readonly serviceMethods;
     private checkTypeList;
     constructor(registerService: any);
+    private collectMethods;
     private installContextAccessor;
     regSev(): T;
     checkRequestType(reqData: rpcRequest): boolean;

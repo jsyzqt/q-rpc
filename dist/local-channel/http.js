@@ -21,7 +21,6 @@ class AxoisChannel {
     }
     async send(req) {
         const { payload, binaries } = (0, binaryCodec_1.extractBinary)(req);
-        delete payload.binary;
         if (this.postMode == 'multipart') {
             const form = new FormData();
             for (const item of binaries) {

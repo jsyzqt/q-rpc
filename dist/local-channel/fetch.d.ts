@@ -10,6 +10,10 @@ export interface FetchChannelOptions {
     mode?: 'auto' | 'json' | 'multipart';
     credentials?: RequestCredentials;
     headers?: Record<string, string>;
+    /** Request timeout in ms (covers headers and body). Default: 30000; 0 disables it. */
+    timeout?: number;
+    /** Optional external abort signal. */
+    signal?: AbortSignal;
     /** Inject a fetch implementation (e.g. for Node < 18). Defaults to global fetch. */
     fetch?: typeof fetch;
 }
@@ -28,6 +32,8 @@ export declare class FetchChannel implements QrpcClientTransport {
     private readonly mode;
     private readonly credentials;
     private readonly headers;
+    private readonly timeout;
+    private readonly signal?;
     private readonly fetchImpl?;
     constructor(url: string, options?: FetchChannelOptions);
     send(req: rpcRequest): Promise<rpcResponse>;

@@ -3,6 +3,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.decodeFrame = exports.encodeFrame = exports.toUint8Array = void 0;
 const binaryCodec_1 = require("./binaryCodec");
 const HEADER_LENGTH_BYTES = 4;
+const FRAME_VERSION = 1;
 const toUint8Array = async (data) => {
     if (data instanceof Uint8Array) {
         return data;
@@ -28,7 +29,7 @@ const encodeFrame = async (payload) => {
         metas.push({ id: item.id, length: bytes.byteLength });
         parts.push(bytes);
     }
-    const header = { payload: cleanPayload, binaries: metas };
+    const header = { v: FRAME_VERSION, payload: cleanPayload, binaries: metas };
     const headerBytes = new TextEncoder().encode(JSON.stringify(header));
     const bodyLength = parts.reduce((sum, part) => sum + part.byteLength, 0);
     const frame = new Uint8Array(HEADER_LENGTH_BYTES + headerBytes.byteLength + bodyLength);
@@ -44,14 +45,32 @@ const encodeFrame = async (payload) => {
 exports.encodeFrame = encodeFrame;
 const decodeFrame = (data, binaryType = 'uint8array') => {
     const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+    if (bytes.byteLength < HEADER_LENGTH_BYTES) {
+        throw new Error('Invalid frame: missing header length.');
+    }
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const headerLength = view.getUint32(0, false);
     const headerStart = HEADER_LENGTH_BYTES;
     const headerEnd = headerStart + headerLength;
+    if (headerLength === 0 || headerEnd > bytes.byteLength) {
+        throw new Error('Invalid frame: bad header length.');
+    }
     const header = JSON.parse(new TextDecoder().decode(bytes.subarray(headerStart, headerEnd)));
+    if (header.v !== undefined && header.v !== FRAME_VERSION) {
+        throw new Error(`Unsupported frame version: ${header.v}.`);
+    }
+    if (!Array.isArray(header.binaries)) {
+        throw new Error('Invalid frame: missing binary metadata.');
+    }
     let offset = headerEnd;
     const binaries = [];
     for (const meta of header.binaries) {
+        if (!meta || typeof meta.id !== 'string' || !Number.isInteger(meta.length) || meta.length < 0) {
+            throw new Error('Invalid frame: bad binary metadata.');
+        }
+        if (offset + meta.length > bytes.byteLength) {
+            throw new Error('Invalid frame: truncated binary payload.');
+        }
         const slice = bytes.slice(offset, offset + meta.length);
         offset += meta.length;
         let value = slice;
@@ -62,6 +81,9 @@ const decodeFrame = (data, binaryType = 'uint8array') => {
             value = new Blob([slice]);
         }
         binaries.push({ id: meta.id, data: value });
+    }
+    if (offset !== bytes.byteLength) {
+        throw new Error('Invalid frame: unexpected trailing bytes.');
     }
     return (0, binaryCodec_1.restoreBinary)(header.payload, binaries);
 };

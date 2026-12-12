@@ -1,1 +1,1 @@
-{"version":3,"file":"serializationError.d.ts","sourceRoot":"","sources":["../../src/utils/serializationError.ts"],"names":[],"mappings":"AAQA,eAAO,MAAM,kBAAkB,MAAO,GAAG,uBAYxC,CAAA"}
+{"version":3,"file":"serializationError.d.ts","sourceRoot":"","sources":["../../src/utils/serializationError.ts"],"names":[],"mappings":"AAAA,MAAM,WAAW,yBAAyB;IACtC,iFAAiF;IACjF,YAAY,CAAC,EAAE,OAAO,CAAC;CAC1B;AAeD;;;;GAIG;AACH,eAAO,MAAM,kBAAkB,MAAO,GAAG,YAAY,yBAAyB,KAAG,MA0BhF,CAAC"}

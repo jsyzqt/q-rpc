@@ -16,9 +16,12 @@ export declare class QrpcClientFactory {
     get supportsServerPush(): boolean;
     /**
      * Expose a local service object so the server can push calls to it. Only
-     * supported by bidirectional transports (WebSocket).
+     * supported by bidirectional transports (WebSocket). Pass `methods` to
+     * restrict which methods a remote server may invoke.
      */
-    expose<T>(service: T): void;
+    expose<T>(service: T, options?: {
+        methods?: string[];
+    }): void;
     load<T>(): T;
 }
 //# sourceMappingURL=local.d.ts.map

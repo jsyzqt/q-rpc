@@ -75,15 +75,24 @@ class QrpcClientFactory {
     }
     /**
      * Expose a local service object so the server can push calls to it. Only
-     * supported by bidirectional transports (WebSocket).
+     * supported by bidirectional transports (WebSocket). Pass `methods` to
+     * restrict which methods a remote server may invoke.
      */
-    expose(service) {
+    expose(service, options) {
         const channel = this.rpcChannel;
         if (typeof channel.onCall !== 'function') {
             throw new Error('The configured transport does not support server push.');
         }
+        const allowedMethods = (options === null || options === void 0 ? void 0 : options.methods) ? new Set(options.methods) : undefined;
         const dispatcher = new remote_1.qRPCServer(service);
         channel.onCall(async (request) => {
+            if (allowedMethods && !allowedMethods.has(request.method)) {
+                return {
+                    isErr: true,
+                    errCode: 403,
+                    errMsg: `Server push method '${request.method}' is not allowed.`,
+                };
+            }
             try {
                 dispatcher.checkRequestType(request);
                 return await dispatcher.parseMethod(request);

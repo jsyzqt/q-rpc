@@ -89,6 +89,8 @@ class QrpcWsServer {
         this.supportsServerPush = true;
         this.connections = new Map();
         this.createContext = options.createContext;
+        this.verifyClient = options.verifyClient;
+        this.allowedOrigins = options.allowedOrigins;
         this.pushTimeout = (_a = options.pushTimeout) !== null && _a !== void 0 ? _a : 0;
         if (options.wss) {
             this.wss = options.wss;
@@ -100,10 +102,40 @@ class QrpcWsServer {
                 path: (_b = options.path) !== null && _b !== void 0 ? _b : '/rpc',
                 maxPayload: options.maxPayload,
                 perMessageDeflate: options.perMessageDeflate,
+                verifyClient: (info) => this.verifyHandshake({
+                    origin: info.origin,
+                    secure: info.secure,
+                    req: info.req,
+                }),
             });
             this.ownsWss = true;
         }
         this.wss.on('connection', (socket, req) => this.onConnection(socket, req));
+    }
+    verifyHandshake(info) {
+        if (!this.isOriginAllowed(info.origin)) {
+            return false;
+        }
+        if (this.verifyClient && !this.verifyClient(info)) {
+            return false;
+        }
+        return true;
+    }
+    isOriginAllowed(origin) {
+        const allowed = this.allowedOrigins;
+        if (!allowed) {
+            return true;
+        }
+        if (typeof allowed === 'function') {
+            return allowed(origin);
+        }
+        if (allowed instanceof RegExp) {
+            return typeof origin === 'string' && allowed.test(origin);
+        }
+        if (allowed.includes('*')) {
+            return true;
+        }
+        return typeof origin === 'string' && allowed.includes(origin);
     }
     get server() {
         return this.wss;
@@ -137,6 +169,21 @@ class QrpcWsServer {
     }
     onConnection(socket, req) {
         var _a;
+        // Fallback check for reused WebSocketServers where `verifyClient` could
+        // not be injected during construction.
+        if (!this.verifyHandshake({
+            origin: req.headers.origin,
+            secure: !!req.socket.encrypted,
+            req,
+        })) {
+            try {
+                socket.close(1008, 'origin not allowed');
+            }
+            catch (closeError) {
+                // ignore
+            }
+            return;
+        }
         const connection = new WsConnection(socket, this.pushTimeout);
         try {
             connection.context = (_a = this.createContext) === null || _a === void 0 ? void 0 : _a.call(this, socket, req, connection);
