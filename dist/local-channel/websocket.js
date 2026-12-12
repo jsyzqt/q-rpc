@@ -4,6 +4,7 @@ exports.WebSocketChannel = void 0;
 const wsFrame_1 = require("../utils/wsFrame");
 const serializationError_1 = require("../utils/serializationError");
 const WS_OPEN = 1;
+const WS_HIGH_WATER_MARK = 1024 * 1024; // 1 MiB
 const delay = (ms) => new Promise(resolve => {
     const timer = setTimeout(resolve, ms);
     if (typeof timer.unref === 'function') {
@@ -29,6 +30,7 @@ class WebSocketChannel {
         this.type = 'websocket';
         this.supportsServerPush = true;
         this.pending = new Map();
+        this.sendChain = Promise.resolve();
         this.closedByUser = false;
         this.reconnectAttempts = 0;
         this.autoReconnect = (_a = options.autoReconnect) !== null && _a !== void 0 ? _a : false;
@@ -82,21 +84,18 @@ class WebSocketChannel {
             this.pending.set(req.id, call);
             // The timeout above also covers connecting/reconnecting, so a stuck
             // connection can never leave the caller waiting forever.
-            this.ensureOpen().then(() => {
+            this.ensureOpen()
+                .then(() => this.enqueueSend(async () => {
                 if (this.pending.get(req.id) !== call) {
                     return;
                 }
-                try {
-                    this.socket.send(frame);
+                await this.waitForCapacity();
+                if (this.pending.get(req.id) !== call) {
+                    return;
                 }
-                catch (e) {
-                    this.pending.delete(req.id);
-                    if (call.timer) {
-                        clearTimeout(call.timer);
-                    }
-                    reject(e);
-                }
-            }, e => {
+                this.socket.send(frame);
+            }))
+                .catch(e => {
                 if (this.pending.get(req.id) === call) {
                     this.pending.delete(req.id);
                     if (call.timer) {
@@ -106,6 +105,20 @@ class WebSocketChannel {
                 }
             });
         });
+    }
+    enqueueSend(task) {
+        const run = this.sendChain.then(task, task);
+        this.sendChain = run.then(() => undefined, () => undefined);
+        return run;
+    }
+    async waitForCapacity() {
+        var _a;
+        while (this.socket && ((_a = this.socket.bufferedAmount) !== null && _a !== void 0 ? _a : 0) > WS_HIGH_WATER_MARK) {
+            if (this.socket.readyState !== WS_OPEN) {
+                throw new Error('WebSocket connection closed.');
+            }
+            await delay(5);
+        }
     }
     close(code, reason) {
         this.closedByUser = true;
@@ -254,9 +267,15 @@ class WebSocketChannel {
         }
         try {
             const frame = await (0, wsFrame_1.encodeFrame)({ kind: 'result', id, response });
-            if (this.socket && this.socket.readyState === WS_OPEN) {
-                this.socket.send(frame);
-            }
+            await this.enqueueSend(async () => {
+                if (!this.socket || this.socket.readyState !== WS_OPEN) {
+                    return;
+                }
+                await this.waitForCapacity();
+                if (this.socket && this.socket.readyState === WS_OPEN) {
+                    this.socket.send(frame);
+                }
+            });
         }
         catch (e) {
             // Socket gone; drop the result.

@@ -4,11 +4,12 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.KK = exports.QrpcParser = void 0;
+const stream_1 = require("stream");
 const body_parser_1 = __importDefault(require("body-parser"));
 const express_async_handler_1 = __importDefault(require("express-async-handler"));
 const multer_1 = __importDefault(require("multer"));
-const serializationError_1 = require("../utils/serializationError");
 const binaryCodec_1 = require("../utils/binaryCodec");
+const dispatch_1 = require("./dispatch");
 const DEFAULT_MULTER_LIMITS = {
     fileSize: 50 * 1024 * 1024, // 50 MiB per file
     files: 100,
@@ -25,17 +26,18 @@ const createMultipartParser = (options) => {
         },
     });
 };
+const DEFAULT_BODY_PARSER_LIMIT = '50mb';
+const createBodyParserOptions = (options) => {
+    if (!options) {
+        return { limit: DEFAULT_BODY_PARSER_LIMIT };
+    }
+    return { limit: DEFAULT_BODY_PARSER_LIMIT, ...options };
+};
 const isMultipartRequest = (req) => {
     var _a, _b;
     const contentType = String((_b = (_a = req.headers) === null || _a === void 0 ? void 0 : _a['content-type']) !== null && _b !== void 0 ? _b : '');
     return contentType.includes('multipart/form-data');
 };
-const errorResponse = (e) => ({
-    isErr: true,
-    errCode: 1,
-    errMsg: 'Error occours when checking input request data.',
-    remoteThrowed: (0, serializationError_1.serializationError)(e),
-});
 /**
  * Serialize an rpc response. When the response carries binary data it is encoded
  * as `multipart/form-data` (a `rpc-json` part plus one part per binary value);
@@ -60,18 +62,25 @@ const respond = async (res, rpcRes) => {
     form.append('rpc-json', JSON.stringify(payload));
     const response = new Response(form);
     res.setHeader('Content-Type', response.headers.get('content-type') || 'multipart/form-data');
-    const buffer = Buffer.from(await response.arrayBuffer());
-    res.end(buffer);
+    if (!response.body) {
+        res.end();
+        return;
+    }
+    // Stream the multipart body instead of buffering the whole payload.
+    const stream = stream_1.Readable.fromWeb(response.body);
+    stream.on('error', () => {
+        try {
+            res.destroy();
+        }
+        catch (e) {
+            // ignore
+        }
+    });
+    stream.pipe(res);
 };
 const runMethods = async (qrpcServer, req, res, rpcReq) => {
-    try {
-        qrpcServer.checkRequestType(rpcReq);
-        const re = await qrpcServer.parseMethod(rpcReq, req, res);
-        await respond(res, re);
-    }
-    catch (e) {
-        await respond(res, errorResponse(e));
-    }
+    const re = await (0, dispatch_1.dispatchRequest)(qrpcServer, rpcReq, req, res);
+    await respond(res, re);
 };
 const decodeRequest = (req) => {
     if (isMultipartRequest(req)) {
@@ -91,14 +100,14 @@ class QrpcParser {
     static rpc(qrpcServer, bodyParserOptions, multerOptions) {
         return [
             createMultipartParser(multerOptions).any(),
-            body_parser_1.default.json(bodyParserOptions),
+            body_parser_1.default.json(createBodyParserOptions(bodyParserOptions)),
             (0, express_async_handler_1.default)(async (req, res, next) => {
                 let rpcReq;
                 try {
                     rpcReq = decodeRequest(req);
                 }
                 catch (e) {
-                    await respond(res, errorResponse(e));
+                    await respond(res, (0, dispatch_1.rpcErrorResponse)(e, 'Error occours when checking input request data.'));
                     return;
                 }
                 await runMethods(qrpcServer, req, res, rpcReq);
@@ -107,14 +116,14 @@ class QrpcParser {
     }
     static rpcJson(qrpcServer, bodyParserOptions) {
         return [
-            body_parser_1.default.json(bodyParserOptions),
+            body_parser_1.default.json(createBodyParserOptions(bodyParserOptions)),
             (0, express_async_handler_1.default)(async (req, res, next) => {
                 let rpcReq;
                 try {
                     rpcReq = decodeRequest(req);
                 }
                 catch (e) {
-                    await respond(res, errorResponse(e));
+                    await respond(res, (0, dispatch_1.rpcErrorResponse)(e, 'Error occours when checking input request data.'));
                     return;
                 }
                 await runMethods(qrpcServer, req, res, rpcReq);
@@ -130,7 +139,7 @@ class QrpcParser {
                     rpcReq = decodeRequest(req);
                 }
                 catch (e) {
-                    await respond(res, errorResponse(e));
+                    await respond(res, (0, dispatch_1.rpcErrorResponse)(e, 'Error occours when checking input request data.'));
                     return;
                 }
                 await runMethods(qrpcServer, req, res, rpcReq);

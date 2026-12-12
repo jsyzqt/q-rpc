@@ -14,6 +14,9 @@ export declare const isBinaryPlaceholder: (value: any) => value is string;
  * and collecting the original binary data into `binaries`. Works for arrays,
  * plain objects and class instances (enumerable properties); circular structures
  * are rejected with a clear error.
+ *
+ * When there is nothing to transform the original object is returned as-is, so
+ * JSON-only payloads avoid a full deep clone.
  */
 export declare const extractBinary: (input: any) => {
     payload: any;

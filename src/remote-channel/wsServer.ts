@@ -3,8 +3,8 @@ import { WebSocketServer, WebSocket } from 'ws';
 import { qRPCServer } from '../remote';
 import { QrpcMessage, QrpcServerTransport, rpcRequest, rpcResponse } from '../interfaces';
 import { encodeFrame, decodeFrame, toUint8Array } from '../utils/wsFrame';
-import { serializationError } from '../utils/serializationError';
 import { getUniqueID } from '../utils/random-id';
+import { dispatchRequest, rpcErrorResponse } from './dispatch';
 
 export interface QrpcWsVerifyInfo {
     origin: string | undefined;
@@ -49,18 +49,14 @@ export interface QrpcConnection {
     close(code?: number, reason?: string): void;
 }
 
-const errorResponse = (e: any): rpcResponse => ({
-    isErr: true,
-    errCode: 1,
-    errMsg: 'Error occours when handling request data.',
-    remoteThrowed: serializationError(e),
-});
-
 class WsConnection implements QrpcConnection {
     public readonly id = getUniqueID();
     public context: any;
 
     private readonly pending = new Map<string, PendingPush>();
+    // Serialize sends per connection; awaiting the socket send callback applies
+    // backpressure so large payloads / slow clients do not grow memory unbounded.
+    private sendChain: Promise<void> = Promise.resolve();
 
     constructor(public readonly socket: WebSocket, private readonly pushTimeout: number) { }
 
@@ -127,9 +123,27 @@ class WsConnection implements QrpcConnection {
         this.pending.clear();
     }
 
-    private async send(message: QrpcMessage): Promise<void> {
+    private send(message: QrpcMessage): Promise<void> {
+        const run = this.sendChain.then(
+            () => this.writeEncoded(message),
+            () => this.writeEncoded(message),
+        );
+        this.sendChain = run.then(() => undefined, () => undefined);
+        return run;
+    }
+
+    private async writeEncoded(message: QrpcMessage): Promise<void> {
         const frame = await encodeFrame(message);
-        this.socket.send(frame);
+        await this.writeFrame(frame);
+    }
+
+    private writeFrame(frame: Uint8Array): Promise<void> {
+        if (this.socket.readyState !== WebSocket.OPEN) {
+            return Promise.reject(new Error('WebSocket is not open.'));
+        }
+        return new Promise<void>((resolve, reject) => {
+            this.socket.send(frame, err => err ? reject(err) : resolve());
+        });
     }
 }
 
@@ -226,7 +240,7 @@ export class QrpcWsServer<T> implements QrpcServerTransport<T> {
         const results = await Promise.allSettled(
             [...this.connections.values()].map(connection => connection.call(method, args, additionID)),
         );
-        return results.map(result => result.status === 'fulfilled' ? result.value : errorResponse(result.reason));
+        return results.map(result => result.status === 'fulfilled' ? result.value : rpcErrorResponse(result.reason));
     }
 
     public close(callback?: (err?: Error) => void): void {
@@ -315,13 +329,12 @@ export class QrpcWsServer<T> implements QrpcServerTransport<T> {
         }
 
         if (message.kind === 'call') {
-            let response: rpcResponse;
-            try {
-                this.qrpcServer.checkRequestType(message.request);
-                response = await this.qrpcServer.parseMethod(message.request, connection.context, connection);
-            } catch (e) {
-                response = errorResponse(e);
-            }
+            const response = await dispatchRequest(
+                this.qrpcServer,
+                message.request,
+                connection.context,
+                connection,
+            );
             try {
                 await connection.sendResult(message.id, response);
             } catch (e) {

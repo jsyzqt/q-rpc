@@ -38,6 +38,10 @@ class TestService {
         return undefined;
     }
 
+    async payloadLength(value: string) {
+        return value.length;
+    }
+
     async boom() {
         throw new Error('kaboom');
     }
@@ -70,6 +74,10 @@ const main = async () => {
         assert.strictEqual(await rpc.concat('foo', 'bar'), 'foobar', 'plain strings');
         assert.strictEqual(await rpc.sum([1, 2, 3, 4]), 10, 'array argument');
         assert.strictEqual(await rpc.returnsUndefined(), undefined, 'undefined return');
+
+        // Body-parser default limit was raised (previously 100kb -> 413).
+        const bigPayload = 'x'.repeat(300 * 1024);
+        assert.strictEqual(await rpc.payloadLength(bigPayload), bigPayload.length, 'large JSON payload accepted');
 
         const echoed = await rpc.echoBinary(Buffer.from([1, 2, 3]));
         assert.deepStrictEqual(await toBytes(echoed), [1, 2, 3], 'binary in -> binary out');

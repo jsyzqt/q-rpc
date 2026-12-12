@@ -7,6 +7,8 @@ import { WsBinaryType } from '../utils/wsFrame';
 export interface WebSocketLike {
     readyState: number;
     binaryType?: string;
+    /** Bytes queued but not yet written. Used for backpressure. */
+    bufferedAmount?: number;
     send(data: any): void;
     close(code?: number, reason?: string): void;
     onopen: ((event: any) => void) | null;
@@ -56,6 +58,7 @@ export declare class WebSocketChannel implements QrpcClientTransport {
     private socket?;
     private connecting?;
     private readonly pending;
+    private sendChain;
     private closedByUser;
     private reconnectAttempts;
     private pushHandler?;
@@ -77,6 +80,8 @@ export declare class WebSocketChannel implements QrpcClientTransport {
     onCall(handler: QrpcPushHandler): void;
     connect(): Promise<void>;
     send(req: rpcRequest): Promise<rpcResponse>;
+    private enqueueSend;
+    private waitForCapacity;
     close(code?: number, reason?: string): void;
     private ensureOpen;
     private connectWithRetry;

@@ -1,6 +1,17 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.checkVariableType = void 0;
+// Cache the expected-name set per check list. `qRPCServer` reuses the same list
+// instance for every request, so this avoids rebuilding it on each call.
+const expectedNameCache = new WeakMap();
+const getExpectedNames = (checkList) => {
+    let names = expectedNameCache.get(checkList);
+    if (!names) {
+        names = new Set(checkList.map(v => v.name));
+        expectedNameCache.set(checkList, names);
+    }
+    return names;
+};
 /**
  * Validate that `data` contains exactly the expected fields with the expected
  * types. Pure - never mutates `data` or `checkList`.
@@ -12,8 +23,8 @@ const checkVariableType = (data, checkList) => {
     if (typeof data !== 'object' || Array.isArray(data)) {
         throw new Error('Request input data should be an object.');
     }
-    const expectedNames = checkList.map(v => v.name);
-    const unexpectedNames = Object.keys(data).filter(name => !expectedNames.includes(name));
+    const expectedNames = getExpectedNames(checkList);
+    const unexpectedNames = Object.keys(data).filter(name => !expectedNames.has(name));
     if (unexpectedNames.length > 0) {
         throw new Error(`Unexcept variable in request input, which are ${JSON.stringify(unexpectedNames)}`);
     }

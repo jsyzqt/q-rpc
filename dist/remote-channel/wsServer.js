@@ -3,20 +3,17 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.QrpcWsServer = void 0;
 const ws_1 = require("ws");
 const wsFrame_1 = require("../utils/wsFrame");
-const serializationError_1 = require("../utils/serializationError");
 const random_id_1 = require("../utils/random-id");
-const errorResponse = (e) => ({
-    isErr: true,
-    errCode: 1,
-    errMsg: 'Error occours when handling request data.',
-    remoteThrowed: (0, serializationError_1.serializationError)(e),
-});
+const dispatch_1 = require("./dispatch");
 class WsConnection {
     constructor(socket, pushTimeout) {
         this.socket = socket;
         this.pushTimeout = pushTimeout;
         this.id = (0, random_id_1.getUniqueID)();
         this.pending = new Map();
+        // Serialize sends per connection; awaiting the socket send callback applies
+        // backpressure so large payloads / slow clients do not grow memory unbounded.
+        this.sendChain = Promise.resolve();
     }
     call(method, args = [], additionID = 'server') {
         const id = `srv_${(0, random_id_1.getUniqueID)()}`;
@@ -71,9 +68,22 @@ class WsConnection {
         }
         this.pending.clear();
     }
-    async send(message) {
+    send(message) {
+        const run = this.sendChain.then(() => this.writeEncoded(message), () => this.writeEncoded(message));
+        this.sendChain = run.then(() => undefined, () => undefined);
+        return run;
+    }
+    async writeEncoded(message) {
         const frame = await (0, wsFrame_1.encodeFrame)(message);
-        this.socket.send(frame);
+        await this.writeFrame(frame);
+    }
+    writeFrame(frame) {
+        if (this.socket.readyState !== ws_1.WebSocket.OPEN) {
+            return Promise.reject(new Error('WebSocket is not open.'));
+        }
+        return new Promise((resolve, reject) => {
+            this.socket.send(frame, err => err ? reject(err) : resolve());
+        });
     }
 }
 /**
@@ -154,7 +164,7 @@ class QrpcWsServer {
     /** Push a call to every connected client. Rejected pushes become error responses. */
     async broadcast(method, args = [], additionID) {
         const results = await Promise.allSettled([...this.connections.values()].map(connection => connection.call(method, args, additionID)));
-        return results.map(result => result.status === 'fulfilled' ? result.value : errorResponse(result.reason));
+        return results.map(result => result.status === 'fulfilled' ? result.value : (0, dispatch_1.rpcErrorResponse)(result.reason));
     }
     close(callback) {
         for (const connection of this.connections.values()) {
@@ -239,14 +249,7 @@ class QrpcWsServer {
             return;
         }
         if (message.kind === 'call') {
-            let response;
-            try {
-                this.qrpcServer.checkRequestType(message.request);
-                response = await this.qrpcServer.parseMethod(message.request, connection.context, connection);
-            }
-            catch (e) {
-                response = errorResponse(e);
-            }
+            const response = await (0, dispatch_1.dispatchRequest)(this.qrpcServer, message.request, connection.context, connection);
             try {
                 await connection.sendResult(message.id, response);
             }

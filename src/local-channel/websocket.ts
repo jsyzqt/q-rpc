@@ -3,6 +3,7 @@ import { encodeFrame, decodeFrame, WsBinaryType } from '../utils/wsFrame';
 import { serializationError } from '../utils/serializationError';
 
 const WS_OPEN = 1;
+const WS_HIGH_WATER_MARK = 1024 * 1024; // 1 MiB
 
 /**
  * Minimal structural type satisfied by both the browser `WebSocket` and the
@@ -11,6 +12,8 @@ const WS_OPEN = 1;
 export interface WebSocketLike {
     readyState: number;
     binaryType?: string;
+    /** Bytes queued but not yet written. Used for backpressure. */
+    bufferedAmount?: number;
     send(data: any): void;
     close(code?: number, reason?: string): void;
     onopen: ((event: any) => void) | null;
@@ -74,6 +77,7 @@ export class WebSocketChannel implements QrpcClientTransport {
     private socket?: WebSocketLike;
     private connecting?: Promise<void>;
     private readonly pending = new Map<string, PendingCall>();
+    private sendChain: Promise<void> = Promise.resolve();
     private closedByUser = false;
     private reconnectAttempts = 0;
     private pushHandler?: QrpcPushHandler;
@@ -146,22 +150,18 @@ export class WebSocketChannel implements QrpcClientTransport {
 
             // The timeout above also covers connecting/reconnecting, so a stuck
             // connection can never leave the caller waiting forever.
-            this.ensureOpen().then(
-                () => {
+            this.ensureOpen()
+                .then(() => this.enqueueSend(async () => {
                     if (this.pending.get(req.id) !== call) {
                         return;
                     }
-                    try {
-                        this.socket!.send(frame);
-                    } catch (e) {
-                        this.pending.delete(req.id);
-                        if (call.timer) {
-                            clearTimeout(call.timer);
-                        }
-                        reject(e);
+                    await this.waitForCapacity();
+                    if (this.pending.get(req.id) !== call) {
+                        return;
                     }
-                },
-                e => {
+                    this.socket!.send(frame);
+                }))
+                .catch(e => {
                     if (this.pending.get(req.id) === call) {
                         this.pending.delete(req.id);
                         if (call.timer) {
@@ -169,9 +169,23 @@ export class WebSocketChannel implements QrpcClientTransport {
                         }
                         reject(e);
                     }
-                },
-            );
+                });
         });
+    }
+
+    private enqueueSend(task: () => Promise<void>): Promise<void> {
+        const run = this.sendChain.then(task, task);
+        this.sendChain = run.then(() => undefined, () => undefined);
+        return run;
+    }
+
+    private async waitForCapacity(): Promise<void> {
+        while (this.socket && (this.socket.bufferedAmount ?? 0) > WS_HIGH_WATER_MARK) {
+            if (this.socket.readyState !== WS_OPEN) {
+                throw new Error('WebSocket connection closed.');
+            }
+            await delay(5);
+        }
     }
 
     public close(code?: number, reason?: string): void {
@@ -323,9 +337,15 @@ export class WebSocketChannel implements QrpcClientTransport {
 
         try {
             const frame = await encodeFrame({ kind: 'result', id, response } as QrpcMessage);
-            if (this.socket && this.socket.readyState === WS_OPEN) {
-                this.socket.send(frame);
-            }
+            await this.enqueueSend(async () => {
+                if (!this.socket || this.socket.readyState !== WS_OPEN) {
+                    return;
+                }
+                await this.waitForCapacity();
+                if (this.socket && this.socket.readyState === WS_OPEN) {
+                    this.socket.send(frame);
+                }
+            });
         } catch (e) {
             // Socket gone; drop the result.
         }

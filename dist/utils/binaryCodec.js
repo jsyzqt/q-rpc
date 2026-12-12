@@ -106,13 +106,60 @@ const walkExtract = (value, binaries, seen) => {
     }
     return value;
 };
+// Cheap pre-scan: only clone when there is actually something to transform
+// (binary data or Map/Set). Also validates circular structures.
+const requiresTransform = (value, seen) => {
+    if ((0, exports.isBinaryData)(value)) {
+        return true;
+    }
+    if (Array.isArray(value)) {
+        if (seen.has(value)) {
+            throw new Error('Cannot serialize a circular structure.');
+        }
+        seen.add(value);
+        let result = false;
+        for (const item of value) {
+            if (requiresTransform(item, seen)) {
+                result = true;
+                break;
+            }
+        }
+        seen.delete(value);
+        return result;
+    }
+    if (value instanceof Map || value instanceof Set) {
+        return true;
+    }
+    if (value !== null && typeof value === 'object' && !isPassthroughObject(value)) {
+        if (seen.has(value)) {
+            throw new Error('Cannot serialize a circular structure.');
+        }
+        seen.add(value);
+        let result = false;
+        for (const key of Object.keys(value)) {
+            if (requiresTransform(value[key], seen)) {
+                result = true;
+                break;
+            }
+        }
+        seen.delete(value);
+        return result;
+    }
+    return false;
+};
 /**
  * Deep-clone `input`, replacing every binary value with a string placeholder id
  * and collecting the original binary data into `binaries`. Works for arrays,
  * plain objects and class instances (enumerable properties); circular structures
  * are rejected with a clear error.
+ *
+ * When there is nothing to transform the original object is returned as-is, so
+ * JSON-only payloads avoid a full deep clone.
  */
 const extractBinary = (input) => {
+    if (!requiresTransform(input, new WeakSet())) {
+        return { payload: input, binaries: [] };
+    }
     const binaries = [];
     const payload = walkExtract(input, binaries, new WeakSet());
     return { payload, binaries };
