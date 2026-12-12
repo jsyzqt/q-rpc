@@ -3,9 +3,19 @@
     "version": "1.0.4",
     "description": "",
     "main": "dist/core.js",
+    "types": "dist/core.d.ts",
+    "files": [
+        "dist",
+        "README.md",
+        "LICENSE"
+    ],
+    "engines": {
+        "node": ">=18"
+    },
     "scripts": {
-        "test": "ts-node src/test/rpc.test.ts && ts-node src/test/ws.test.ts && ts-node src/test/transport.test.ts && ts-node src/test/p0.test.ts && ts-node src/test/p1.test.ts",
-        "build": "npx tsc"
+        "test": "ts-node src/test/rpc.test.ts && ts-node src/test/ws.test.ts && ts-node src/test/transport.test.ts && ts-node src/test/p0.test.ts && ts-node src/test/p1.test.ts && ts-node src/test/p2.test.ts",
+        "build": "npx tsc",
+        "prepack": "npm run build"
     },
     "repository": {
         "type": "git",
@@ -19,6 +29,7 @@
     },
     "homepage": "https://github.com/jsyzqt/q-rpc#readme",
     "dependencies": {
+        "@types/ws": "^8.5.13",
         "axios": "^1.7.8",
         "body-parser": "^1.20.3",
         "express-async-handler": "^1.2.0",
@@ -29,14 +40,13 @@
         "@types/body-parser": "^1.19.5",
         "@types/express": "^5.0.0",
         "@types/multer": "^1.4.12",
-        "@types/ws": "^8.5.13",
         "express": "^4.21.1",
         "np": "^10.1.0",
         "ts-node": "^10.9.2",
         "typescript": "^5.7.2"
     },
     "np": {
-        "2fa": false
+        "2fa": true
     },
     "publishConfig": {
         "access": "public",

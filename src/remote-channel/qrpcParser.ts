@@ -1,28 +1,59 @@
 import bodyParser from 'body-parser';
 import asyncHandler from 'express-async-handler';
 import multer from 'multer';
-import type { RequestHandler } from 'express';
 import { serializationError } from '../utils/serializationError';
 import { extractBinary, restoreBinary, toBlob, QrpcBinaryItem } from '../utils/binaryCodec';
 import { qRPCServer } from '../remote';
 import { rpcRequest, rpcResponse } from '../interfaces';
 
-type NextFunction = (err?: any) => void;
+// Structural middleware/option types so emitted declarations do not depend on
+// `express`, `@types/body-parser` or `@types/multer`.
+export type QrpcNextFunction = (err?: any) => void;
+export type QrpcRequestHandler = (req: any, res: any, next: QrpcNextFunction) => any;
 
-const DEFAULT_MULTER_LIMITS: multer.Options['limits'] = {
+export interface QrpcBodyParserOptions {
+    limit?: string | number;
+    strict?: boolean;
+    type?: any;
+    reviver?: (key: string, value: any) => any;
+    verify?: (req: any, res: any, buf: any, encoding: string) => void;
+    [key: string]: any;
+}
+
+export interface QrpcUploadLimits {
+    fieldNameSize?: number;
+    fieldSize?: number;
+    fields?: number;
+    fileSize?: number;
+    files?: number;
+    parts?: number;
+    headerPairs?: number;
+    [key: string]: any;
+}
+
+export interface QrpcMultipartOptions {
+    dest?: string;
+    storage?: any;
+    fileFilter?: any;
+    limits?: QrpcUploadLimits;
+    preservePath?: boolean;
+    [key: string]: any;
+}
+
+const DEFAULT_MULTER_LIMITS: QrpcUploadLimits = {
     fileSize: 50 * 1024 * 1024, // 50 MiB per file
     files: 100,
     fields: 100,
     parts: 200,
 };
 
-const createMultipartParser = (options?: multer.Options) => multer({
+const createMultipartParser = (options?: QrpcMultipartOptions) => multer({
     ...options,
     limits: {
         ...DEFAULT_MULTER_LIMITS,
         ...(options?.limits ?? {}),
     },
-});
+} as multer.Options);
 
 const isMultipartRequest = (req: any): boolean => {
     const contentType = String(req.headers?.['content-type'] ?? '');
@@ -93,11 +124,11 @@ export class QrpcParser {
      * Content-type aware middleware. Handles both `application/json` and
      * `multipart/form-data` requests, and returns binary responses as multipart.
      */
-    static rpc<T>(qrpcServer: qRPCServer<T>, bodyParserOptions?: bodyParser.OptionsJson, multerOptions?: multer.Options): RequestHandler[] {
+    static rpc<T>(qrpcServer: qRPCServer<T>, bodyParserOptions?: QrpcBodyParserOptions, multerOptions?: QrpcMultipartOptions): QrpcRequestHandler[] {
         return [
             createMultipartParser(multerOptions).any(),
-            bodyParser.json(bodyParserOptions),
-            asyncHandler(async (req: any, res: any, next: NextFunction) => {
+            bodyParser.json(bodyParserOptions as bodyParser.OptionsJson | undefined),
+            asyncHandler(async (req: any, res: any, next: QrpcNextFunction) => {
                 let rpcReq: rpcRequest;
                 try {
                     rpcReq = decodeRequest(req);
@@ -110,10 +141,10 @@ export class QrpcParser {
         ];
     }
 
-    static rpcJson<T>(qrpcServer: qRPCServer<T>, bodyParserOptions?: bodyParser.OptionsJson): RequestHandler[] {
+    static rpcJson<T>(qrpcServer: qRPCServer<T>, bodyParserOptions?: QrpcBodyParserOptions): QrpcRequestHandler[] {
         return [
-            bodyParser.json(bodyParserOptions),
-            asyncHandler(async (req: any, res: any, next: NextFunction) => {
+            bodyParser.json(bodyParserOptions as bodyParser.OptionsJson | undefined),
+            asyncHandler(async (req: any, res: any, next: QrpcNextFunction) => {
                 let rpcReq: rpcRequest;
                 try {
                     rpcReq = decodeRequest(req);
@@ -126,10 +157,10 @@ export class QrpcParser {
         ];
     }
 
-    static rpcMultipart<T>(qrpcServer: qRPCServer<T>, multerOptions?: multer.Options): RequestHandler[] {
+    static rpcMultipart<T>(qrpcServer: qRPCServer<T>, multerOptions?: QrpcMultipartOptions): QrpcRequestHandler[] {
         return [
             createMultipartParser(multerOptions).any(),
-            asyncHandler(async (req: any, res: any, next: NextFunction) => {
+            asyncHandler(async (req: any, res: any, next: QrpcNextFunction) => {
                 let rpcReq: rpcRequest;
                 try {
                     rpcReq = decodeRequest(req);

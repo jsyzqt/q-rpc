@@ -29,5 +29,5 @@ export declare const restoreBinary: (payload: any, binaries: QrpcBinaryItem[] | 
  * Normalize any supported binary value into a Blob so it can be appended to a
  * (browser or Node 18+) FormData instance.
  */
-export declare const toBlob: (data: any) => Blob;
+export declare const toBlob: (data: any) => any;
 //# sourceMappingURL=binaryCodec.d.ts.map

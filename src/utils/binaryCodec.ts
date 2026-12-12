@@ -182,7 +182,7 @@ export const restoreBinary = (payload: any, binaries: QrpcBinaryItem[] | Map<str
  * Normalize any supported binary value into a Blob so it can be appended to a
  * (browser or Node 18+) FormData instance.
  */
-export const toBlob = (data: any): Blob => {
+export const toBlob = (data: any): any => {
     if (typeof Blob !== 'undefined' && data instanceof Blob) {
         return data;
     }

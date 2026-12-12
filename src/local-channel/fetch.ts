@@ -1,6 +1,42 @@
 import { QrpcClientTransport, rpcRequest, rpcResponse } from '../interfaces';
 import { extractBinary, restoreBinary, toBlob, QrpcBinaryItem } from '../utils/binaryCodec';
 
+// Structural types so the emitted declarations do not depend on the DOM lib.
+export interface QrpcAbortSignal {
+    readonly aborted: boolean;
+    addEventListener(type: 'abort', listener: () => void): void;
+    removeEventListener(type: 'abort', listener: () => void): void;
+}
+
+export interface QrpcResponseHeaders {
+    get(name: string): string | null;
+}
+
+export interface QrpcFormData {
+    get(name: string): any;
+    forEach(callback: (value: any, key: string) => void): void;
+}
+
+export interface QrpcResponse {
+    readonly ok: boolean;
+    readonly status: number;
+    readonly statusText: string;
+    readonly headers: QrpcResponseHeaders;
+    text(): Promise<string>;
+    json(): Promise<any>;
+    formData(): Promise<QrpcFormData>;
+}
+
+export interface QrpcFetchInit {
+    method?: string;
+    body?: any;
+    headers?: Record<string, string>;
+    credentials?: 'omit' | 'same-origin' | 'include';
+    signal?: QrpcAbortSignal;
+}
+
+export type QrpcFetch = (url: string, init?: QrpcFetchInit) => Promise<QrpcResponse>;
+
 export interface FetchChannelOptions {
     /**
      * Request encoding.
@@ -10,14 +46,14 @@ export interface FetchChannelOptions {
      * - `multipart`: always send `multipart/form-data`.
      */
     mode?: 'auto' | 'json' | 'multipart';
-    credentials?: RequestCredentials;
+    credentials?: 'omit' | 'same-origin' | 'include';
     headers?: Record<string, string>;
     /** Request timeout in ms (covers headers and body). Default: 30000; 0 disables it. */
     timeout?: number;
     /** Optional external abort signal. */
-    signal?: AbortSignal;
+    signal?: QrpcAbortSignal;
     /** Inject a fetch implementation (e.g. for Node < 18). Defaults to global fetch. */
-    fetch?: typeof fetch;
+    fetch?: QrpcFetch;
 }
 
 /**
@@ -33,11 +69,11 @@ export class FetchChannel implements QrpcClientTransport {
     public readonly supportsServerPush = false;
 
     private readonly mode: 'auto' | 'json' | 'multipart';
-    private readonly credentials: RequestCredentials;
+    private readonly credentials: 'omit' | 'same-origin' | 'include';
     private readonly headers: Record<string, string>;
     private readonly timeout: number;
-    private readonly signal?: AbortSignal;
-    private readonly fetchImpl?: typeof fetch;
+    private readonly signal?: QrpcAbortSignal;
+    private readonly fetchImpl?: QrpcFetch;
 
     constructor(private readonly url: string, options: FetchChannelOptions = {}) {
         this.mode = options.mode ?? 'auto';
@@ -49,7 +85,8 @@ export class FetchChannel implements QrpcClientTransport {
     }
 
     public async send(req: rpcRequest): Promise<rpcResponse> {
-        const fetchImpl = this.fetchImpl ?? (typeof fetch !== 'undefined' ? fetch : undefined);
+        const fetchImpl = this.fetchImpl
+            ?? (typeof fetch !== 'undefined' ? (fetch as unknown as QrpcFetch) : undefined);
         if (!fetchImpl) {
             throw new Error('FetchChannel requires a global fetch implementation (Node 18+ or a modern browser), or one passed via options.fetch.');
         }
@@ -82,7 +119,7 @@ export class FetchChannel implements QrpcClientTransport {
         }
 
         try {
-            let res: Response;
+            let res: QrpcResponse;
             if (useMultipart) {
                 const form = new FormData();
                 for (const item of binaries) {
@@ -94,7 +131,7 @@ export class FetchChannel implements QrpcClientTransport {
                     body: form,
                     credentials: this.credentials,
                     headers: this.headers,
-                    signal: controller.signal,
+                    signal: controller.signal as unknown as QrpcAbortSignal,
                 });
             } else {
                 res = await fetchImpl(this.url, {
@@ -102,7 +139,7 @@ export class FetchChannel implements QrpcClientTransport {
                     body: JSON.stringify(payload),
                     credentials: this.credentials,
                     headers: { 'Content-Type': 'application/json', ...this.headers },
-                    signal: controller.signal,
+                    signal: controller.signal as unknown as QrpcAbortSignal,
                 });
             }
 
@@ -122,7 +159,7 @@ export class FetchChannel implements QrpcClientTransport {
         }
     }
 
-    private async parseResponse(res: Response): Promise<rpcResponse> {
+    private async parseResponse(res: QrpcResponse): Promise<rpcResponse> {
         if (!res.ok) {
             let detail = '';
             try {

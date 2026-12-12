@@ -1,4 +1,33 @@
 import { QrpcClientTransport, rpcRequest, rpcResponse } from '../interfaces';
+export interface QrpcAbortSignal {
+    readonly aborted: boolean;
+    addEventListener(type: 'abort', listener: () => void): void;
+    removeEventListener(type: 'abort', listener: () => void): void;
+}
+export interface QrpcResponseHeaders {
+    get(name: string): string | null;
+}
+export interface QrpcFormData {
+    get(name: string): any;
+    forEach(callback: (value: any, key: string) => void): void;
+}
+export interface QrpcResponse {
+    readonly ok: boolean;
+    readonly status: number;
+    readonly statusText: string;
+    readonly headers: QrpcResponseHeaders;
+    text(): Promise<string>;
+    json(): Promise<any>;
+    formData(): Promise<QrpcFormData>;
+}
+export interface QrpcFetchInit {
+    method?: string;
+    body?: any;
+    headers?: Record<string, string>;
+    credentials?: 'omit' | 'same-origin' | 'include';
+    signal?: QrpcAbortSignal;
+}
+export type QrpcFetch = (url: string, init?: QrpcFetchInit) => Promise<QrpcResponse>;
 export interface FetchChannelOptions {
     /**
      * Request encoding.
@@ -8,14 +37,14 @@ export interface FetchChannelOptions {
      * - `multipart`: always send `multipart/form-data`.
      */
     mode?: 'auto' | 'json' | 'multipart';
-    credentials?: RequestCredentials;
+    credentials?: 'omit' | 'same-origin' | 'include';
     headers?: Record<string, string>;
     /** Request timeout in ms (covers headers and body). Default: 30000; 0 disables it. */
     timeout?: number;
     /** Optional external abort signal. */
-    signal?: AbortSignal;
+    signal?: QrpcAbortSignal;
     /** Inject a fetch implementation (e.g. for Node < 18). Defaults to global fetch. */
-    fetch?: typeof fetch;
+    fetch?: QrpcFetch;
 }
 /**
  * Transport channel built on the WHATWG Fetch API. Works in modern browsers and

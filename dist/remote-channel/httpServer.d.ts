@@ -1,11 +1,9 @@
-import bodyParser from 'body-parser';
-import type { RequestHandler } from 'express';
-import type multer from 'multer';
 import { qRPCServer } from '../remote';
 import { QrpcServerTransport } from '../interfaces';
+import { QrpcBodyParserOptions, QrpcMultipartOptions, QrpcRequestHandler } from './qrpcParser';
 export interface HttpServerTransportOptions {
-    bodyParserOptions?: bodyParser.OptionsJson;
-    multerOptions?: multer.Options;
+    bodyParserOptions?: QrpcBodyParserOptions;
+    multerOptions?: QrpcMultipartOptions;
 }
 /**
  * Server transport backed by HTTP. Exposes Express middleware that must be
@@ -15,7 +13,7 @@ export interface HttpServerTransportOptions {
 export declare class HttpServerTransport<T> implements QrpcServerTransport<T> {
     readonly type: "http";
     readonly supportsServerPush = false;
-    readonly middleware: RequestHandler[];
+    readonly middleware: QrpcRequestHandler[];
     constructor(qrpcServer: qRPCServer<T>, options?: HttpServerTransportOptions);
     close(callback?: (err?: Error) => void): void;
 }
