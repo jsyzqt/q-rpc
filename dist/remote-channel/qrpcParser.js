@@ -16,16 +16,13 @@ const DEFAULT_MULTER_LIMITS = {
     fields: 100,
     parts: 200,
 };
-const createMultipartParser = (options) => {
-    var _a;
-    return (0, multer_1.default)({
-        ...options,
-        limits: {
-            ...DEFAULT_MULTER_LIMITS,
-            ...((_a = options === null || options === void 0 ? void 0 : options.limits) !== null && _a !== void 0 ? _a : {}),
-        },
-    });
-};
+const createMultipartParser = (options) => { var _a; return (0, multer_1.default)({
+    ...options,
+    limits: {
+        ...DEFAULT_MULTER_LIMITS,
+        ...((_a = options === null || options === void 0 ? void 0 : options.limits) !== null && _a !== void 0 ? _a : {}),
+    },
+}); };
 const DEFAULT_BODY_PARSER_LIMIT = '50mb';
 const createBodyParserOptions = (options) => {
     if (!options) {
@@ -34,7 +31,8 @@ const createBodyParserOptions = (options) => {
     return { limit: DEFAULT_BODY_PARSER_LIMIT, ...options };
 };
 const isMultipartRequest = (req) => {
-    var _a, _b;
+    var _a;
+    var _b;
     const contentType = String((_b = (_a = req.headers) === null || _a === void 0 ? void 0 : _a['content-type']) !== null && _b !== void 0 ? _b : '');
     return contentType.includes('multipart/form-data');
 };

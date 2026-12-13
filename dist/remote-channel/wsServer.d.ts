@@ -42,7 +42,7 @@ export interface QrpcConnection {
  */
 export declare class QrpcWsServer<T> implements QrpcServerTransport<T> {
     private readonly qrpcServer;
-    readonly type: "websocket";
+    readonly type: 'websocket';
     readonly supportsServerPush = true;
     private readonly wss;
     private readonly ownsWss;

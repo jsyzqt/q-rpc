@@ -53,7 +53,7 @@ export interface WebSocketChannelOptions {
  */
 export declare class WebSocketChannel implements QrpcClientTransport {
     private readonly url;
-    readonly type: "websocket";
+    readonly type: 'websocket';
     readonly supportsServerPush = true;
     private socket?;
     private connecting?;

@@ -1,5 +1,5 @@
 import { rpcRequest, rpcResponse, QrpcChannel, QrpcClientTransport } from '../interfaces';
-import axios from 'axios';
+import axios, { AxiosRequestConfig, AxiosResponse } from 'axios';
 
 import { extractBinary, restoreBinary, toBlob } from '../utils/binaryCodec';
 
@@ -14,7 +14,7 @@ export class AxoisChannel implements QrpcClientTransport {
     public readonly type = 'http' as const;
     public readonly supportsServerPush = false;
 
-    constructor(private readonly remotePath: string, private readonly postMode: 'json' | 'multipart' = 'json', private readonly axiosOptions?: axios.AxiosRequestConfig) { }
+    constructor(private readonly remotePath: string, private readonly postMode: 'json' | 'multipart' = 'json', private readonly axiosOptions?: AxiosRequestConfig) { }
 
     public async send(req: rpcRequest): Promise<rpcResponse> {
         const { payload, binaries } = extractBinary(req);
@@ -39,7 +39,7 @@ export class AxoisChannel implements QrpcClientTransport {
         return this.parseResponse(res);
     }
 
-    private parseResponse(res: axios.AxiosResponse): rpcResponse {
+    private parseResponse(res: AxiosResponse): rpcResponse {
         const contentType = String(res.headers?.['content-type'] ?? '');
         if (contentType.includes('multipart/form-data')) {
             throw new Error('AxoisChannel cannot decode multipart response bodies. Use FetchChannel to receive binary return values.');

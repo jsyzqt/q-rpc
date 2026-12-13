@@ -56,7 +56,7 @@ export interface FetchChannelOptions {
  */
 export declare class FetchChannel implements QrpcClientTransport {
     private readonly url;
-    readonly type: "http";
+    readonly type: 'http';
     readonly supportsServerPush = false;
     private readonly mode;
     private readonly credentials;

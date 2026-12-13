@@ -10,7 +10,7 @@ export interface HttpServerTransportOptions {
  * stateless, so it does not support server push.
  */
 export declare class HttpServerTransport<T> implements QrpcServerTransport<T> {
-    readonly type: "http";
+    readonly type: 'http';
     readonly supportsServerPush = false;
     readonly middleware: QrpcRequestHandler[];
     constructor(qrpcServer: QrpcDispatcher, options?: HttpServerTransportOptions);

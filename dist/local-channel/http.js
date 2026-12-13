@@ -38,7 +38,8 @@ class AxoisChannel {
         return this.parseResponse(res);
     }
     parseResponse(res) {
-        var _a, _b;
+        var _a;
+        var _b;
         const contentType = String((_b = (_a = res.headers) === null || _a === void 0 ? void 0 : _a['content-type']) !== null && _b !== void 0 ? _b : '');
         if (contentType.includes('multipart/form-data')) {
             throw new Error('AxoisChannel cannot decode multipart response bodies. Use FetchChannel to receive binary return values.');
