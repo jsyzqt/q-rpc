@@ -185,6 +185,3 @@ export class QrpcParser {
     }
 }
 
-export const KK = () => {
-
-};

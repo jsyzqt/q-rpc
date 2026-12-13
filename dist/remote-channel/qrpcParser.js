@@ -3,7 +3,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.KK = exports.QrpcParser = void 0;
+exports.QrpcParser = void 0;
 const stream_1 = require("stream");
 const body_parser_1 = __importDefault(require("body-parser"));
 const express_async_handler_1 = __importDefault(require("express-async-handler"));
@@ -148,7 +148,4 @@ class QrpcParser {
     }
 }
 exports.QrpcParser = QrpcParser;
-const KK = () => {
-};
-exports.KK = KK;
 //# sourceMappingURL=qrpcParser.js.map

@@ -173,8 +173,20 @@ export class QrpcClientFactory {
                     }
                     else {
                         if (res.local.errMsg) {
-                            const a = typeof res.local.errMsg === 'string' ? { errorMsg: res.local.errMsg } : JSON.parse(res.local.errMsg)
-                            throw Object.assign(new Error(), a)
+                            let errorData: any;
+                            if (typeof res.local.errMsg === 'string') {
+                                try {
+                                    errorData = JSON.parse(res.local.errMsg);
+                                } catch (e) {
+                                    errorData = { errorMsg: res.local.errMsg };
+                                }
+                            } else {
+                                errorData = res.local.errMsg;
+                            }
+                            if (typeof errorData === 'string') {
+                                errorData = { errorMsg: errorData };
+                            }
+                            throw Object.assign(new Error(), errorData)
                         } else {
                             throw new Error('unexpect error.')
                         }

@@ -36,5 +36,4 @@ export declare class QrpcParser {
     static rpcJson<T = any>(qrpcServer: QrpcDispatcher, bodyParserOptions?: QrpcBodyParserOptions): QrpcRequestHandler[];
     static rpcMultipart<T = any>(qrpcServer: QrpcDispatcher, multerOptions?: QrpcMultipartOptions): QrpcRequestHandler[];
 }
-export declare const KK: () => void;
 //# sourceMappingURL=qrpcParser.d.ts.map
