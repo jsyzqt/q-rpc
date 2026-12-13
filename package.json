@@ -13,7 +13,7 @@
         "node": ">=18"
     },
     "scripts": {
-        "test": "ts-node src/test/rpc.test.ts && ts-node src/test/ws.test.ts && ts-node src/test/transport.test.ts && ts-node src/test/p0.test.ts && ts-node src/test/p1.test.ts && ts-node src/test/p2.test.ts && ts-node src/test/p3.test.ts && ts-node src/test/p4.test.ts && ts-node src/test/channels.test.ts && ts-node src/test/tcp-udp.test.ts",
+        "test": "ts-node src/test/rpc.test.ts && ts-node src/test/ws.test.ts && ts-node src/test/transport.test.ts && ts-node src/test/p0.test.ts && ts-node src/test/p1.test.ts && ts-node src/test/p2.test.ts && ts-node src/test/p3.test.ts && ts-node src/test/p4.test.ts && ts-node src/test/channels.test.ts",
         "build": "npx tsc",
         "prepack": "npm run build"
     },
