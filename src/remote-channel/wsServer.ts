@@ -1,7 +1,6 @@
 import type { Server as HttpServer, IncomingMessage } from 'http';
 import { WebSocketServer, WebSocket } from 'ws';
-import { qRPCServer } from '../remote';
-import { QrpcMessage, QrpcServerTransport, rpcRequest, rpcResponse } from '../interfaces';
+import { QrpcDispatcher, QrpcMessage, QrpcServerTransport, rpcRequest, rpcResponse } from '../interfaces';
 import { encodeFrame, decodeFrame, toUint8Array } from '../utils/wsFrame';
 import { getUniqueID } from '../utils/random-id';
 import { dispatchRequest, rpcErrorResponse } from './dispatch';
@@ -164,7 +163,7 @@ export class QrpcWsServer<T> implements QrpcServerTransport<T> {
     private readonly allowedOrigins?: QrpcWsServerOptions['allowedOrigins'];
     private readonly pushTimeout: number;
 
-    constructor(private readonly qrpcServer: qRPCServer<T>, options: QrpcWsServerOptions = {}) {
+    constructor(private readonly qrpcServer: QrpcDispatcher, options: QrpcWsServerOptions = {}) {
         this.createContext = options.createContext;
         this.verifyClient = options.verifyClient;
         this.allowedOrigins = options.allowedOrigins;

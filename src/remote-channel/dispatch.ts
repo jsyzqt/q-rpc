@@ -1,5 +1,4 @@
-import { qRPCServer } from '../remote';
-import { rpcRequest, rpcResponse } from '../interfaces';
+import { QrpcDispatcher, rpcRequest, rpcResponse } from '../interfaces';
 import { serializationError } from '../utils/serializationError';
 
 /** Build an error response shared by all server transports. */
@@ -17,8 +16,8 @@ export const rpcErrorResponse = (
  * Validate and dispatch a request against a {@link qRPCServer}. Shared by the
  * HTTP and WebSocket transports so validation/dispatch logic lives in one place.
  */
-export const dispatchRequest = async <T>(
-    qrpcServer: qRPCServer<T>,
+export const dispatchRequest = async (
+    qrpcServer: QrpcDispatcher,
     request: rpcRequest,
     ...context: any[]
 ): Promise<rpcResponse> => {

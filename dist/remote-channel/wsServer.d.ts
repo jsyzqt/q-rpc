@@ -1,7 +1,6 @@
 import type { Server as HttpServer, IncomingMessage } from 'http';
 import { WebSocketServer, WebSocket } from 'ws';
-import { qRPCServer } from '../remote';
-import { QrpcServerTransport, rpcResponse } from '../interfaces';
+import { QrpcDispatcher, QrpcServerTransport, rpcResponse } from '../interfaces';
 export interface QrpcWsVerifyInfo {
     origin: string | undefined;
     secure: boolean;
@@ -52,7 +51,7 @@ export declare class QrpcWsServer<T> implements QrpcServerTransport<T> {
     private readonly verifyClient?;
     private readonly allowedOrigins?;
     private readonly pushTimeout;
-    constructor(qrpcServer: qRPCServer<T>, options?: QrpcWsServerOptions);
+    constructor(qrpcServer: QrpcDispatcher, options?: QrpcWsServerOptions);
     private verifyHandshake;
     private isOriginAllowed;
     get server(): WebSocketServer;

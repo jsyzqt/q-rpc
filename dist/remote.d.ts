@@ -1,15 +1,23 @@
-import { rpcResponse, rpcRequest } from './interfaces';
+import { QrpcDispatcher, rpcResponse, rpcRequest } from './interfaces';
+export interface QRPCServerOptions {
+    /**
+     * When provided, requests whose `mjRPCClient` is not in this list are
+     * rejected. Omit to accept every client version (backward compatible).
+     */
+    supportedClientVersions?: string[];
+}
 /**
  * Returns the transport context (`req`/`res`, WebSocket connection, ...) for the
  * current call. Unlike the legacy `__innerRpcObjects` field this is safe to read
  * after an `await` under concurrent calls (on Node).
  */
 export declare const getRpcContext: () => any[] | undefined;
-export declare class qRPCServer<T> {
+export declare class qRPCServer<T> implements QrpcDispatcher {
     private readonly registerService;
     private readonly serviceMethods;
+    private readonly supportedClientVersions?;
     private checkTypeList;
-    constructor(registerService: any);
+    constructor(registerService: any, options?: QRPCServerOptions);
     private collectMethods;
     private installContextAccessor;
     regSev(): T;

@@ -1,6 +1,14 @@
-import { rpcResponse, rpcRequest } from './interfaces';
+import { QrpcDispatcher, rpcResponse, rpcRequest } from './interfaces';
 import { serializationError } from './utils/serializationError';
 import { checkVariableType, VariableCheckUnitType } from './utils/typeCheck';
+
+export interface QRPCServerOptions {
+    /**
+     * When provided, requests whose `mjRPCClient` is not in this list are
+     * rejected. Omit to accept every client version (backward compatible).
+     */
+    supportedClientVersions?: string[];
+}
 
 interface RpcContextStorage {
     run<R>(store: any[], callback: () => R): R;
@@ -48,8 +56,9 @@ export const getRpcContext = (): any[] | undefined => rpcContextStorage?.getStor
 // };
 
 
-export class qRPCServer<T> {
-    private readonly serviceMethods: any[];
+export class qRPCServer<T> implements QrpcDispatcher {
+    private readonly serviceMethods: PropertyKey[];
+    private readonly supportedClientVersions?: string[];
 
     private checkTypeList: VariableCheckUnitType[] = [
                 {
@@ -74,7 +83,8 @@ export class qRPCServer<T> {
                 }
             ];
 
-    constructor(private readonly registerService: any) {
+    constructor(private readonly registerService: any, options: QRPCServerOptions = {}) {
+        this.supportedClientVersions = options.supportedClientVersions;
         this.serviceMethods = this.collectMethods();
         this.installContextAccessor();
     }
@@ -131,6 +141,9 @@ export class qRPCServer<T> {
     }
 
     public checkRequestType(reqData: rpcRequest){
+        if (this.supportedClientVersions && reqData && !this.supportedClientVersions.includes(reqData.mjRPCClient)) {
+            throw new Error(`Unsupported client version '${reqData.mjRPCClient}'. Supported: ${this.supportedClientVersions.join(', ')}.`);
+        }
         return checkVariableType(reqData, this.checkTypeList);
     }
 

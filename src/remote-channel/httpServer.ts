@@ -1,5 +1,4 @@
-import { qRPCServer } from '../remote';
-import { QrpcServerTransport } from '../interfaces';
+import { QrpcDispatcher, QrpcServerTransport } from '../interfaces';
 import { QrpcParser, QrpcBodyParserOptions, QrpcMultipartOptions, QrpcRequestHandler } from './qrpcParser';
 
 export interface HttpServerTransportOptions {
@@ -17,7 +16,7 @@ export class HttpServerTransport<T> implements QrpcServerTransport<T> {
     public readonly supportsServerPush = false;
     public readonly middleware: QrpcRequestHandler[];
 
-    constructor(qrpcServer: qRPCServer<T>, options: HttpServerTransportOptions = {}) {
+    constructor(qrpcServer: QrpcDispatcher, options: HttpServerTransportOptions = {}) {
         this.middleware = QrpcParser.rpc(qrpcServer, options.bodyParserOptions, options.multerOptions);
     }
 

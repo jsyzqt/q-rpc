@@ -1,5 +1,4 @@
-import { qRPCServer } from './remote';
-import { QrpcClientTransport, QrpcServerTransport } from './interfaces';
+import { QrpcClientTransport, QrpcDispatcher, QrpcServerTransport } from './interfaces';
 import { FetchChannel, FetchChannelOptions } from './local-channel/fetch';
 import { WebSocketChannel, WebSocketChannelOptions } from './local-channel/websocket';
 import { HttpServerTransport, HttpServerTransportOptions } from './remote-channel/httpServer';
@@ -28,9 +27,12 @@ export interface WebSocketTransportServerOptions extends QrpcWsServerOptions {
 export type ServerTransportOptions = HttpTransportServerOptions | WebSocketTransportServerOptions;
 
 /**
- * Create a client transport by `type`. Both transports implement the same
- * {@link QrpcClientTransport} contract, so callers only choose the transport.
+ * Create a client transport by `type`. Overloads return the concrete channel so
+ * transport-specific APIs (e.g. `WebSocketChannel.setAutoReconnect`) stay typed.
  */
+export function createClientTransport(options: HttpClientTransportOptions): FetchChannel;
+export function createClientTransport(options: WebSocketClientTransportOptions): WebSocketChannel;
+export function createClientTransport(options: ClientTransportOptions): QrpcClientTransport;
 export function createClientTransport(options: ClientTransportOptions): QrpcClientTransport {
     if (options.type === 'websocket') {
         return new WebSocketChannel(options.url, options);
@@ -39,10 +41,13 @@ export function createClientTransport(options: ClientTransportOptions): QrpcClie
 }
 
 /**
- * Create a server transport by `type`. Both transports implement the same
- * {@link QrpcServerTransport} contract; only WebSocket supports server push.
+ * Create a server transport by `type`. Overloads return the concrete transport so
+ * `.middleware` (HTTP) and push APIs (WebSocket) stay available without casts.
  */
-export function createServerTransport<T>(qrpcServer: qRPCServer<T>, options: ServerTransportOptions): QrpcServerTransport<T> {
+export function createServerTransport<T = any>(qrpcServer: QrpcDispatcher, options: HttpTransportServerOptions): HttpServerTransport<T>;
+export function createServerTransport<T = any>(qrpcServer: QrpcDispatcher, options: WebSocketTransportServerOptions): QrpcWsServer<T>;
+export function createServerTransport<T = any>(qrpcServer: QrpcDispatcher, options: ServerTransportOptions): QrpcServerTransport<T>;
+export function createServerTransport<T = any>(qrpcServer: QrpcDispatcher, options: ServerTransportOptions): QrpcServerTransport<T> {
     if (options.type === 'websocket') {
         return new QrpcWsServer(qrpcServer, options);
     }

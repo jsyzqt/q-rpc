@@ -1,0 +1,57 @@
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.QrpcServiceRegistry = void 0;
+const remote_1 = require("./remote");
+const toDispatcher = (service, options) => {
+    if (service && typeof service.parseMethod === 'function' && typeof service.checkRequestType === 'function') {
+        return service;
+    }
+    return new remote_1.qRPCServer(service, options);
+};
+/**
+ * Routes requests to different services by `rpcRequest.additionID`. Implements
+ * the same {@link QrpcDispatcher} surface as `qRPCServer`, so it can be used
+ * anywhere a single server can (HTTP middleware, WebSocket server, ...).
+ */
+class QrpcServiceRegistry {
+    constructor() {
+        this.dispatchers = new Map();
+    }
+    /** Register a service (object or existing qRPCServer) for an `additionID`. */
+    register(additionID, service, options) {
+        this.dispatchers.set(additionID, toDispatcher(service, options));
+        return this;
+    }
+    /** Fallback service used when no `additionID` matches. */
+    setDefault(service, options) {
+        this.fallback = toDispatcher(service, options);
+        return this;
+    }
+    has(additionID) {
+        return this.dispatchers.has(additionID);
+    }
+    resolve(additionID) {
+        var _a;
+        return (_a = this.dispatchers.get(additionID)) !== null && _a !== void 0 ? _a : this.fallback;
+    }
+    checkRequestType(reqData) {
+        const dispatcher = this.resolve(reqData.additionID);
+        if (!dispatcher) {
+            throw new Error(`No service registered for additionID '${reqData.additionID}'.`);
+        }
+        return dispatcher.checkRequestType(reqData);
+    }
+    parseMethod(reqData, ...args) {
+        const dispatcher = this.resolve(reqData.additionID);
+        if (!dispatcher) {
+            return Promise.resolve({
+                isErr: true,
+                errCode: 404,
+                errMsg: `No service registered for additionID '${reqData.additionID}'.`,
+            });
+        }
+        return dispatcher.parseMethod(reqData, ...args);
+    }
+}
+exports.QrpcServiceRegistry = QrpcServiceRegistry;
+//# sourceMappingURL=registry.js.map

@@ -27,6 +27,14 @@ export interface rpcCallback {
 export interface QrpcChannel {
     send(request: rpcRequest): Promise<rpcResponse>;
 }
+/**
+ * Common surface implemented by `qRPCServer` and `QrpcServiceRegistry`, so
+ * transports can dispatch to either a single service or a multi-service registry.
+ */
+export interface QrpcDispatcher {
+    checkRequestType(reqData: rpcRequest): boolean;
+    parseMethod(reqData: rpcRequest, ...args: any[]): Promise<rpcResponse>;
+}
 export type QrpcTransportType = 'http' | 'websocket';
 /**
  * Message envelope used by bidirectional transports (WebSocket). `call` is sent

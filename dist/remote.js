@@ -41,7 +41,7 @@ exports.getRpcContext = getRpcContext;
 //         typeof e.message === 'string';
 // };
 class qRPCServer {
-    constructor(registerService) {
+    constructor(registerService, options = {}) {
         this.registerService = registerService;
         this.checkTypeList = [
             {
@@ -65,6 +65,7 @@ class qRPCServer {
                 type: 'string'
             }
         ];
+        this.supportedClientVersions = options.supportedClientVersions;
         this.serviceMethods = this.collectMethods();
         this.installContextAccessor();
     }
@@ -113,6 +114,9 @@ class qRPCServer {
         return this.registerService;
     }
     checkRequestType(reqData) {
+        if (this.supportedClientVersions && reqData && !this.supportedClientVersions.includes(reqData.mjRPCClient)) {
+            throw new Error(`Unsupported client version '${reqData.mjRPCClient}'. Supported: ${this.supportedClientVersions.join(', ')}.`);
+        }
         return (0, typeCheck_1.checkVariableType)(reqData, this.checkTypeList);
     }
     // private checkRequestType(reqData: rpcRequest) {
