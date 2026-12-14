@@ -83,6 +83,7 @@ const main = async () => {
 
     const unknown = await dispatchRequest(registry, makeRequest('add', [1, 2], 'nope'));
     assert.strictEqual(unknown.isErr, true, 'unknown additionID rejected');
+    assert.strictEqual(unknown.errCode, 404, 'unknown additionID => 404');
     const directUnknown = await registry.parseMethod(makeRequest('add', [1, 2], 'nope'));
     assert.strictEqual(directUnknown.errCode, 404, 'unknown additionID => 404');
 
@@ -101,6 +102,19 @@ const main = async () => {
 
     const newClient = await dispatchRequest(strict, { ...makeRequest('ping'), mjRPCClient: '2.0' });
     assert.strictEqual(newClient.remoteReturned, 'pong', 'supported version accepted');
+
+    // 3b. Server-side method allowlist.
+    class Device {
+        async read() { return 'read'; }
+        async write() { return 'write'; }
+        internal() { return 'internal'; }
+    }
+    const restricted = new qRPCServer<Device>(new Device(), { methods: ['read'] });
+    assert.strictEqual((await dispatchRequest(restricted, makeRequest('read'))).remoteReturned, 'read', 'allowed method');
+    assert.strictEqual((await dispatchRequest(restricted, makeRequest('write'))).isErr, true, 'blocked method');
+    assert.strictEqual((await dispatchRequest(restricted, makeRequest('internal'))).isErr, true, 'internal method blocked');
+    const emptyAllowlist = new qRPCServer<Device>(new Device(), { methods: [] });
+    assert.strictEqual((await dispatchRequest(emptyAllowlist, makeRequest('read'))).isErr, true, 'empty allowlist exposes nothing');
 
     // 4. Namespace exports are consistent.
     assert.strictEqual(typeof (ClientChannel as any).FetchChannel, 'function', 'ClientChannel.FetchChannel');

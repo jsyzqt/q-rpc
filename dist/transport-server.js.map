@@ -1,0 +1,1 @@
+{"version":3,"file":"transport-server.js","sourceRoot":"","sources":["../src/transport-server.ts"],"names":[],"mappings":";;;;AACA,4DAA8F;oGAArF,gCAAmB;AAC5B,wDAA8E;6FAArE,uBAAY;AAmBrB,+BAA+C,UAA0B,EAAE,OAA+B;IACtG,IAAI,OAAO,CAAC,IAAI,KAAK,WAAW,EAAE,CAAC;QAC/B,OAAO,IAAI,uBAAY,CAAC,UAAU,EAAE,OAAO,CAAC,CAAC;IACjD,CAAC;IACD,OAAO,IAAI,gCAAmB,CAAC,UAAU,EAAE,OAAO,CAAC,CAAC;AACxD,CAAC"}

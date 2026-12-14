@@ -10,6 +10,9 @@ assert.strictEqual(pkg.types, 'dist/core.d.ts', 'types field points at declarati
 assert.ok(Array.isArray(pkg.files) && pkg.files.includes('dist'), 'files includes dist');
 assert.ok(pkg.engines && String(pkg.engines.node).includes('18'), 'node >= 18 engine declared');
 assert.strictEqual(pkg.scripts.prepack, 'npm run build', 'prepack rebuilds dist');
+assert.ok(pkg.exports && pkg.exports['./client'] && pkg.exports['./server'] && pkg.exports['./protocol'], 'exports subpaths declared');
+assert.ok(pkg.typesVersions && pkg.typesVersions['*'].client && pkg.typesVersions['*'].server && pkg.typesVersions['*'].protocol, 'typesVersions maps subpaths');
+assert.ok(!pkg.scripts['test:local'], 'no test:local script pointing at an untracked file');
 assert.ok(pkg.dependencies['@types/ws'], '@types/ws shipped for ws declarations');
 assert.ok(!pkg.devDependencies['@types/ws'], '@types/ws not only a dev dependency');
 assert.strictEqual(pkg.np['2fa'], true, 'np 2fa restored');

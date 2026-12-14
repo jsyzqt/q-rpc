@@ -1,26 +1,21 @@
 "use strict";
+var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    var desc = Object.getOwnPropertyDescriptor(m, k);
+    if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
+      desc = { enumerable: true, get: function() { return m[k]; } };
+    }
+    Object.defineProperty(o, k2, desc);
+}) : (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    o[k2] = m[k];
+}));
+var __exportStar = (this && this.__exportStar) || function(m, exports) {
+    for (var p in m) if (p !== "default" && !Object.prototype.hasOwnProperty.call(exports, p)) __createBinding(exports, m, p);
+};
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.QrpcWsServer = exports.HttpServerTransport = exports.WebSocketChannel = exports.FetchChannel = void 0;
-exports.createClientTransport = createClientTransport;
-exports.createServerTransport = createServerTransport;
-const fetch_1 = require("./local-channel/fetch");
-Object.defineProperty(exports, "FetchChannel", { enumerable: true, get: function () { return fetch_1.FetchChannel; } });
-const websocket_1 = require("./local-channel/websocket");
-Object.defineProperty(exports, "WebSocketChannel", { enumerable: true, get: function () { return websocket_1.WebSocketChannel; } });
-const httpServer_1 = require("./remote-channel/httpServer");
-Object.defineProperty(exports, "HttpServerTransport", { enumerable: true, get: function () { return httpServer_1.HttpServerTransport; } });
-const wsServer_1 = require("./remote-channel/wsServer");
-Object.defineProperty(exports, "QrpcWsServer", { enumerable: true, get: function () { return wsServer_1.QrpcWsServer; } });
-function createClientTransport(options) {
-    if (options.type === 'websocket') {
-        return new websocket_1.WebSocketChannel(options.url, options);
-    }
-    return new fetch_1.FetchChannel(options.url, options);
-}
-function createServerTransport(qrpcServer, options) {
-    if (options.type === 'websocket') {
-        return new wsServer_1.QrpcWsServer(qrpcServer, options);
-    }
-    return new httpServer_1.HttpServerTransport(qrpcServer, options);
-}
+// Backwards-compatible barrel. Prefer the `client`, `server` and `protocol`
+// entry points so browser bundles do not pull in server-only dependencies.
+__exportStar(require("./transport-client"), exports);
+__exportStar(require("./transport-server"), exports);
 //# sourceMappingURL=transport.js.map

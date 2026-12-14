@@ -8,6 +8,12 @@ export interface QRPCServerOptions {
      * rejected. Omit to accept every client version (backward compatible).
      */
     supportedClientVersions?: string[];
+    /**
+     * When provided, only these method names can be invoked remotely. Omit to
+     * expose every public/instance method (backward compatible). An empty array
+     * exposes nothing.
+     */
+    methods?: string[];
 }
 
 interface RpcContextStorage {
@@ -85,7 +91,15 @@ export class qRPCServer<T> implements QrpcDispatcher {
 
     constructor(private readonly registerService: any, options: QRPCServerOptions = {}) {
         this.supportedClientVersions = options.supportedClientVersions;
-        this.serviceMethods = this.collectMethods();
+
+        const collected = this.collectMethods();
+        if (options.methods) {
+            const allowed = new Set(options.methods);
+            this.serviceMethods = collected.filter(name => typeof name === 'string' && allowed.has(name));
+        } else {
+            this.serviceMethods = collected;
+        }
+
         this.installContextAccessor();
     }
 

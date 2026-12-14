@@ -104,6 +104,16 @@ const main = async () => {
         }
         assert.ok(threw, 'remote error should throw');
 
+        let unknownThrew = false;
+        try {
+            await rpc.doesNotExist();
+        } catch (e: any) {
+            unknownThrew = true;
+            assert.ok(String(e.message).includes('No specified Method'), 'unknown method message populated');
+            assert.strictEqual(e.remoteErrorCode, 0, 'error code 0 preserved');
+        }
+        assert.ok(unknownThrew, 'unknown method should throw');
+
         console.log('all rpc tests passed');
     } finally {
         httpServer.close();

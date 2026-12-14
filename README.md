@@ -14,6 +14,22 @@ Works in modern browsers and Node 18+ (relies on the global Fetch API,
 npm install @jsyzqt/q-rpc
 ```
 
+## Entry points
+
+Use subpath imports so a browser bundle never pulls in server-only dependencies:
+
+| import | scope |
+| --- | --- |
+| `@jsyzqt/q-rpc/client` | client factory, `FetchChannel`, `WebSocketChannel`, legacy channels |
+| `@jsyzqt/q-rpc/server` | `qRPCServer`, registry, HTTP / WebSocket server transports |
+| `@jsyzqt/q-rpc/protocol` | message types, binary codec, frame codec |
+| `@jsyzqt/q-rpc` | legacy root entry (everything; Node.js only) |
+
+```ts
+import { clientFactory, FetchChannel } from '@jsyzqt/q-rpc/client';
+import { qRPCServer, QrpcParser } from '@jsyzqt/q-rpc/server';
+```
+
 ## Transports
 
 The transport is chosen, not hard-coded. Client transports implement
@@ -45,7 +61,7 @@ binary return values as `multipart/form-data`:
 
 ```ts
 import express from 'express';
-import { qRPCServer, RemoteChannel } from '@jsyzqt/q-rpc';
+import { qRPCServer, QrpcParser } from '@jsyzqt/q-rpc/server';
 
 class MathService {
     add(a: number, b: number) {
@@ -60,12 +76,20 @@ class MathService {
     makeBytes() {
         return Buffer.from([1, 2, 3, 4]);
     }
+
+    // not reachable remotely when `methods` is provided
+    internalHelper() {
+        return 'internal';
+    }
 }
 
 const app = express();
-const server = new qRPCServer(new MathService());
+const server = new qRPCServer(new MathService(), {
+    // Optional allowlist: omit to expose every instance/prototype method.
+    methods: ['add', 'echoBytes', 'makeBytes'],
+});
 
-app.post('/rpc', RemoteChannel.QrpcParser.rpc(server));
+app.post('/rpc', QrpcParser.rpc(server));
 
 app.listen(3000);
 ```
@@ -78,7 +102,7 @@ values. Inside a browser, binary values come back as `Blob` / `File`; in Node th
 same is true (Node 18+) unless your channel normalizes them.
 
 ```ts
-import { clientFactory, FetchChannel } from '@jsyzqt/q-rpc';
+import { clientFactory, FetchChannel } from '@jsyzqt/q-rpc/client';
 
 const client = new clientFactory(new FetchChannel('http://localhost:3000/rpc'), 'default');
 const rpc = client.load<any>();
@@ -111,7 +135,7 @@ via `wss`):
 
 ```ts
 import http from 'http';
-import { qRPCServer, QrpcWsServer } from '@jsyzqt/q-rpc';
+import { qRPCServer, QrpcWsServer } from '@jsyzqt/q-rpc/server';
 
 const server = new qRPCServer(new MathService());
 const httpServer = http.createServer();
@@ -124,7 +148,7 @@ httpServer.listen(3000);
 Client:
 
 ```ts
-import { clientFactory, WebSocketChannel } from '@jsyzqt/q-rpc';
+import { clientFactory, WebSocketChannel } from '@jsyzqt/q-rpc/client';
 
 const channel = new WebSocketChannel('ws://localhost:3000/rpc', {
     // Node 18 has no global WebSocket - pass the "ws" implementation.
@@ -133,7 +157,7 @@ const channel = new WebSocketChannel('ws://localhost:3000/rpc', {
     autoReconnect: true,        // keep the connection alive
     reconnectInterval: 1000,    // ms between attempts
     maxReconnectAttempts: Infinity,
-    requestTimeout: 0,          // 0 disables per-call timeout
+    requestTimeout: 30000,      // per-call timeout in ms (0 disables)
     binaryType: 'blob',         // 'blob' | 'arraybuffer' | 'uint8array'
 });
 
@@ -167,6 +191,9 @@ cf.expose({
     },
 });
 ```
+
+> Pass `{ methods: ['notify'] }` as the second argument to `expose` to restrict
+> which methods the server is allowed to invoke.
 
 ```ts
 // server

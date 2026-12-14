@@ -66,7 +66,14 @@ class qRPCServer {
             }
         ];
         this.supportedClientVersions = options.supportedClientVersions;
-        this.serviceMethods = this.collectMethods();
+        const collected = this.collectMethods();
+        if (options.methods) {
+            const allowed = new Set(options.methods);
+            this.serviceMethods = collected.filter(name => typeof name === 'string' && allowed.has(name));
+        }
+        else {
+            this.serviceMethods = collected;
+        }
         this.installContextAccessor();
     }
     collectMethods() {

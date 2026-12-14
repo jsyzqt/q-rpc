@@ -39,10 +39,9 @@ export class QrpcServiceRegistry implements QrpcDispatcher {
 
     public checkRequestType(reqData: rpcRequest): boolean {
         const dispatcher = this.resolve(reqData.additionID);
-        if (!dispatcher) {
-            throw new Error(`No service registered for additionID '${reqData.additionID}'.`);
-        }
-        return dispatcher.checkRequestType(reqData);
+        // Unknown service: defer to parseMethod so the caller receives a
+        // structured 404 instead of a generic validation error.
+        return dispatcher ? dispatcher.checkRequestType(reqData) : true;
     }
 
     public parseMethod(reqData: rpcRequest, ...args: any[]): Promise<rpcResponse> {

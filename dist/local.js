@@ -126,30 +126,52 @@ class QrpcClientFactory {
                     return cached;
                 }
                 const method = async (...args) => {
+                    var _a;
                     const res = await this.client.remoteCall(props, args, this.additionID);
                     if (!res.isErr) {
                         return res.data;
                     }
                     else if (res.remote !== undefined && res.remote.isErr) {
+                        const remote = res.remote;
                         let remoteErr = new Error();
-                        if (res.remote.remoteThrowed) {
+                        if (remote.remoteThrowed) {
+                            let parsed;
                             try {
-                                remoteErr = Object.assign(new Error(), JSON.parse(res.remote.remoteThrowed));
+                                parsed = JSON.parse(remote.remoteThrowed);
+                            }
+                            catch (e) {
+                                parsed = remote.remoteThrowed;
+                            }
+                            if (parsed && typeof parsed === 'object') {
+                                remoteErr = Object.assign(new Error(), parsed);
+                                if (!remoteErr.message) {
+                                    remoteErr.message = typeof parsed.message === 'string'
+                                        ? parsed.message
+                                        : String(remote.remoteThrowed);
+                                }
+                                // @ts-ignore
+                                remoteErr.remoteThrowdError = (_a = parsed.message) !== null && _a !== void 0 ? _a : remote.remoteThrowed;
+                            }
+                            else {
+                                remoteErr = new Error(typeof parsed === 'string' ? parsed : String(parsed));
                                 // @ts-ignore
                                 remoteErr.remoteThrowdError = remoteErr.message;
                             }
-                            catch (e) {
-                                // @ts-ignore
-                                remoteErr.remoteThrowdError = res.remote.remoteThrowed;
-                            }
                         }
-                        if (res.remote.errMsg) {
-                            // @ts-ignore
-                            remoteErr.remoteErrorMassage = res.remote.errMsg;
+                        // Errors without a remote exception object (e.g. an unknown
+                        // method) only carry errMsg; make it the Error message.
+                        if (!remoteErr.message && remote.errMsg) {
+                            remoteErr.message = remote.errMsg;
                         }
-                        if (res.remote.errCode) {
+                        if (remote.errMsg) {
                             // @ts-ignore
-                            remoteErr.remoteErrorCode = res.remote.errCode;
+                            remoteErr.remoteErrorMassage = remote.errMsg;
+                        }
+                        // Preserve error code 0 (e.g. unknown method) by checking
+                        // for undefined rather than truthiness.
+                        if (remote.errCode !== undefined) {
+                            // @ts-ignore
+                            remoteErr.remoteErrorCode = remote.errCode;
                         }
                         throw remoteErr;
                     }

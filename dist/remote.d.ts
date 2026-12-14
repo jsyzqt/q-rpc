@@ -5,6 +5,12 @@ export interface QRPCServerOptions {
      * rejected. Omit to accept every client version (backward compatible).
      */
     supportedClientVersions?: string[];
+    /**
+     * When provided, only these method names can be invoked remotely. Omit to
+     * expose every public/instance method (backward compatible). An empty array
+     * exposes nothing.
+     */
+    methods?: string[];
 }
 /**
  * Returns the transport context (`req`/`res`, WebSocket connection, ...) for the
