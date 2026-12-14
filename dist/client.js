@@ -1,6 +1,6 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.createClientTransport = exports.DummyProtocol = exports.dummyChannel = exports.AxoisChannel = exports.WebSocketChannel = exports.FetchChannel = exports.QrpcErrorCode = exports.QrpcError = exports.clientFactory = exports.QrpcClientFactory = exports.Qrpclient = void 0;
+exports.createClientTransport = exports.DummyProtocol = exports.dummyChannel = exports.AxoisChannel = exports.WebSocketChannel = exports.FetchChannel = exports.QrpcMetricsRegistry = exports.QRPC_TASK_SERVICE = exports.SequentialTaskIdGenerator = exports.InMemoryTaskStore = exports.QrpcTaskService = exports.QrpcTaskRegistry = exports.QrpcErrorCode = exports.QrpcError = exports.clientFactory = exports.QrpcClientFactory = exports.Qrpclient = void 0;
 // Browser-friendly client entry point. Must not import server transports.
 var local_1 = require("./local");
 Object.defineProperty(exports, "Qrpclient", { enumerable: true, get: function () { return local_1.Qrpclient; } });
@@ -9,6 +9,14 @@ Object.defineProperty(exports, "clientFactory", { enumerable: true, get: functio
 var errors_1 = require("./errors");
 Object.defineProperty(exports, "QrpcError", { enumerable: true, get: function () { return errors_1.QrpcError; } });
 Object.defineProperty(exports, "QrpcErrorCode", { enumerable: true, get: function () { return errors_1.QrpcErrorCode; } });
+var tasks_1 = require("./tasks");
+Object.defineProperty(exports, "QrpcTaskRegistry", { enumerable: true, get: function () { return tasks_1.QrpcTaskRegistry; } });
+Object.defineProperty(exports, "QrpcTaskService", { enumerable: true, get: function () { return tasks_1.QrpcTaskService; } });
+Object.defineProperty(exports, "InMemoryTaskStore", { enumerable: true, get: function () { return tasks_1.InMemoryTaskStore; } });
+Object.defineProperty(exports, "SequentialTaskIdGenerator", { enumerable: true, get: function () { return tasks_1.SequentialTaskIdGenerator; } });
+Object.defineProperty(exports, "QRPC_TASK_SERVICE", { enumerable: true, get: function () { return tasks_1.QRPC_TASK_SERVICE; } });
+var metrics_1 = require("./metrics");
+Object.defineProperty(exports, "QrpcMetricsRegistry", { enumerable: true, get: function () { return metrics_1.QrpcMetricsRegistry; } });
 var fetch_1 = require("./local-channel/fetch");
 Object.defineProperty(exports, "FetchChannel", { enumerable: true, get: function () { return fetch_1.FetchChannel; } });
 var websocket_1 = require("./local-channel/websocket");

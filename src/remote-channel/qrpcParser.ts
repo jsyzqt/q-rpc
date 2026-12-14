@@ -6,7 +6,9 @@ import { extractBinary, restoreBinary, toBlob, QrpcBinaryItem, QrpcBinaryMeta } 
 import { QrpcDispatcher, rpcRequest, rpcResponse } from '../interfaces';
 import { httpStatusForError, QrpcError, QrpcErrorCode } from '../errors';
 import { serializationError } from '../utils/serializationError';
-import { dispatchRequest, rpcErrorResponse } from './dispatch';
+import { dispatchCall, rpcErrorResponse } from './dispatch';
+import type { QrpcTaskRegistry } from '../tasks';
+import type { QrpcMetrics } from '../metrics';
 
 // Structural middleware/option types so emitted declarations do not depend on
 // `express`, `@types/body-parser` or `@types/multer`.
@@ -40,6 +42,11 @@ export interface QrpcMultipartOptions {
     limits?: QrpcUploadLimits;
     preservePath?: boolean;
     [key: string]: any;
+}
+
+export interface QrpcParserDispatchOptions {
+    taskRegistry?: QrpcTaskRegistry;
+    metrics?: QrpcMetrics;
 }
 
 const DEFAULT_MULTER_LIMITS: QrpcUploadLimits = {
@@ -123,9 +130,39 @@ const respond = async (res: any, rpcRes: rpcResponse): Promise<void> => {
     stream.pipe(res);
 };
 
-const runMethods = async (qrpcServer: QrpcDispatcher, req: any, res: any, rpcReq: rpcRequest): Promise<void> => {
-    const re = await dispatchRequest(qrpcServer, rpcReq, req, res);
-    await respond(res, re);
+const runMethods = async (
+    qrpcServer: QrpcDispatcher,
+    req: any,
+    res: any,
+    rpcReq: rpcRequest,
+    dispatchOptions?: QrpcParserDispatchOptions,
+): Promise<void> => {
+    const headers = req.headers ?? {};
+    const idempotencyKey = headers['x-qrpc-idempotency-key'];
+    const taskId = headers['x-qrpc-task-id'];
+    const deadlineHeader = headers['x-qrpc-deadline'];
+    const metaHeader = headers['x-qrpc-meta'];
+
+    let meta: Record<string, any> | undefined;
+    if (metaHeader) {
+        try {
+            meta = JSON.parse(String(metaHeader));
+        } catch (e) {
+            meta = undefined;
+        }
+    }
+
+    const response = await dispatchCall(qrpcServer, rpcReq, {
+        transport: 'http',
+        extra: [req, res],
+        idempotencyKey: idempotencyKey ? String(idempotencyKey) : undefined,
+        taskId: taskId ? String(taskId) : undefined,
+        deadline: deadlineHeader ? Number(deadlineHeader) : undefined,
+        meta,
+        taskRegistry: dispatchOptions?.taskRegistry,
+        metrics: dispatchOptions?.metrics,
+    });
+    await respond(res, response);
 };
 
 const decodeRequest = (req: any): rpcRequest => {
@@ -155,7 +192,7 @@ export class QrpcParser {
      * Content-type aware middleware. Handles both `application/json` and
      * `multipart/form-data` requests, and returns binary responses as multipart.
      */
-    static rpc<T = any>(qrpcServer: QrpcDispatcher, bodyParserOptions?: QrpcBodyParserOptions, multerOptions?: QrpcMultipartOptions): QrpcRequestHandler[] {
+    static rpc<T = any>(qrpcServer: QrpcDispatcher, bodyParserOptions?: QrpcBodyParserOptions, multerOptions?: QrpcMultipartOptions, dispatchOptions?: QrpcParserDispatchOptions): QrpcRequestHandler[] {
         return [
             createMultipartParser(multerOptions).any(),
             bodyParser.json(createBodyParserOptions(bodyParserOptions)),
@@ -172,12 +209,12 @@ export class QrpcParser {
                     })));
                     return;
                 }
-                await runMethods(qrpcServer, req, res, rpcReq);
+                await runMethods(qrpcServer, req, res, rpcReq, dispatchOptions);
             }),
         ];
     }
 
-    static rpcJson<T = any>(qrpcServer: QrpcDispatcher, bodyParserOptions?: QrpcBodyParserOptions): QrpcRequestHandler[] {
+    static rpcJson<T = any>(qrpcServer: QrpcDispatcher, bodyParserOptions?: QrpcBodyParserOptions, dispatchOptions?: QrpcParserDispatchOptions): QrpcRequestHandler[] {
         return [
             bodyParser.json(createBodyParserOptions(bodyParserOptions)),
             asyncHandler(async (req: any, res: any, next: QrpcNextFunction) => {
@@ -193,12 +230,12 @@ export class QrpcParser {
                     })));
                     return;
                 }
-                await runMethods(qrpcServer, req, res, rpcReq);
+                await runMethods(qrpcServer, req, res, rpcReq, dispatchOptions);
             }),
         ];
     }
 
-    static rpcMultipart<T = any>(qrpcServer: QrpcDispatcher, multerOptions?: QrpcMultipartOptions): QrpcRequestHandler[] {
+    static rpcMultipart<T = any>(qrpcServer: QrpcDispatcher, multerOptions?: QrpcMultipartOptions, dispatchOptions?: QrpcParserDispatchOptions): QrpcRequestHandler[] {
         return [
             createMultipartParser(multerOptions).any(),
             asyncHandler(async (req: any, res: any, next: QrpcNextFunction) => {
@@ -214,7 +251,7 @@ export class QrpcParser {
                     })));
                     return;
                 }
-                await runMethods(qrpcServer, req, res, rpcReq);
+                await runMethods(qrpcServer, req, res, rpcReq, dispatchOptions);
             }),
         ];
     }

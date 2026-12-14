@@ -20,8 +20,10 @@ class AxoisChannel {
         this.type = 'http';
         this.supportsServerPush = false;
     }
-    async send(req) {
+    async send(req, options) {
+        var _a, _b;
         const { payload, binaries } = (0, binaryCodec_1.extractBinary)(req);
+        const callHeaders = this.buildCallHeaders(options);
         if (this.postMode == 'multipart') {
             const form = new FormData();
             for (const item of binaries) {
@@ -37,16 +39,40 @@ class AxoisChannel {
             const res = await axios_1.default.post(this.remotePath, form, {
                 validateStatus: () => true,
                 ...this.axiosOptions,
+                headers: {
+                    ...(_a = this.axiosOptions) === null || _a === void 0 ? void 0 : _a.headers,
+                    ...callHeaders,
+                },
             });
             return this.parseResponse(res);
         }
         const res = await axios_1.default.post(this.remotePath, payload, {
-            headers: { 'mjRPCClient': req.mjRPCClient },
             withCredentials: true,
-            validateStatus: () => true,
             ...this.axiosOptions,
+            validateStatus: () => true,
+            headers: {
+                'mjRPCClient': req.mjRPCClient,
+                ...(_b = this.axiosOptions) === null || _b === void 0 ? void 0 : _b.headers,
+                ...callHeaders,
+            },
         });
         return this.parseResponse(res);
+    }
+    buildCallHeaders(options) {
+        const headers = {};
+        if (options === null || options === void 0 ? void 0 : options.idempotencyKey) {
+            headers['x-qrpc-idempotency-key'] = options.idempotencyKey;
+        }
+        if (options === null || options === void 0 ? void 0 : options.taskId) {
+            headers['x-qrpc-task-id'] = options.taskId;
+        }
+        if ((options === null || options === void 0 ? void 0 : options.deadline) !== undefined) {
+            headers['x-qrpc-deadline'] = String(options.deadline);
+        }
+        if (options === null || options === void 0 ? void 0 : options.meta) {
+            headers['x-qrpc-meta'] = JSON.stringify(options.meta);
+        }
+        return headers;
     }
     parseResponse(res) {
         var _a;
@@ -78,7 +104,7 @@ class dummyChannel {
     constructor(dummyProtocol) {
         this.dummyProtocol = dummyProtocol;
     }
-    async send(req) {
+    async send(req, options) {
         return this.dummyProtocol.send(req);
     }
 }

@@ -3,6 +3,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.QrpcClientFactory = exports.Qrpclient = void 0;
 const remote_1 = require("./remote");
 const errors_1 = require("./errors");
+const tasks_1 = require("./tasks");
 const random_id_1 = require("./utils/random-id");
 const serializationError_1 = require("./utils/serializationError");
 class Qrpclient {
@@ -10,7 +11,7 @@ class Qrpclient {
         this.rpcClientVersion = '0.1b';
         this.rpcChannel = rpcChannel;
     }
-    async remoteCall(method, args, additionID) {
+    async remoteCall(method, args, additionID, options) {
         var _a;
         const reqData = {
             mjRPCClient: this.rpcClientVersion,
@@ -21,7 +22,7 @@ class Qrpclient {
         };
         let data;
         try {
-            data = await this.rpcChannel.send(reqData);
+            data = await this.rpcChannel.send(reqData, options);
         }
         catch (e) {
             const error = e instanceof errors_1.QrpcError
@@ -48,6 +49,7 @@ class Qrpclient {
             },
             remote: data,
             request: reqData,
+            taskId: data.taskId,
         };
         if (data == undefined || typeof data.isErr !== 'boolean') {
             result.isErr = true;
@@ -136,6 +138,43 @@ class QrpcClientFactory {
         return this.load();
     }
     load() {
+        return this.createProxy(this.additionID);
+    }
+    /** Load a proxy bound to a different additionID (e.g. the task service). */
+    loadFor(additionID) {
+        return this.createProxy(additionID);
+    }
+    /** Convenience proxy for the built-in task service. */
+    tasks() {
+        return this.createProxy(tasks_1.QRPC_TASK_SERVICE);
+    }
+    /** Typed single call with per-call task/idempotency options. */
+    async call(method, args = [], options) {
+        const res = await this.client.remoteCall(method, args, this.additionID, options);
+        if (!res.isErr) {
+            return res.data;
+        }
+        throw this.toError(res);
+    }
+    /** Like call(), but also returns the task id when task semantics are used. */
+    async callTask(method, args = [], options) {
+        const res = await this.client.remoteCall(method, args, this.additionID, options);
+        if (!res.isErr) {
+            return { taskId: res.taskId, data: res.data };
+        }
+        throw this.toError(res);
+    }
+    toError(res) {
+        var _a;
+        var _b, _c;
+        const info = (_c = (_b = (_a = res.remote) === null || _a === void 0 ? void 0 : _a.error) !== null && _b !== void 0 ? _b : res.local.error) !== null && _c !== void 0 ? _c : {
+            code: errors_1.QrpcErrorCode.INTERNAL_ERROR,
+            message: 'unexpect error.',
+            origin: 'local',
+        };
+        return new errors_1.QrpcError(info, res.request.id);
+    }
+    createProxy(additionID) {
         const methodCache = new Map();
         // These properties are touched implicitly by `await`, `console.log` and
         // `JSON.stringify`. Treating them as RPC methods would trigger bogus
@@ -154,18 +193,11 @@ class QrpcClientFactory {
                     return cached;
                 }
                 const method = async (...args) => {
-                    var _a;
-                    var _b, _c;
-                    const res = await this.client.remoteCall(props, args, this.additionID);
+                    const res = await this.client.remoteCall(props, args, additionID);
                     if (!res.isErr) {
                         return res.data;
                     }
-                    const info = (_c = (_b = (_a = res.remote) === null || _a === void 0 ? void 0 : _a.error) !== null && _b !== void 0 ? _b : res.local.error) !== null && _c !== void 0 ? _c : {
-                        code: errors_1.QrpcErrorCode.INTERNAL_ERROR,
-                        message: 'unexpect error.',
-                        origin: 'local',
-                    };
-                    throw new errors_1.QrpcError(info, res.request.id);
+                    throw this.toError(res);
                 };
                 methodCache.set(props, method);
                 return method;

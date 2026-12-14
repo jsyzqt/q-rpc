@@ -1,4 +1,4 @@
-import { QrpcClientTransport, QrpcPushHandler, rpcRequest, rpcResponse } from '../interfaces';
+import { QrpcClientTransport, QrpcPushHandler, QrpcSendOptions, rpcRequest, rpcResponse } from '../interfaces';
 import { QrpcErrorInfo } from '../errors';
 import { WsBinaryType } from '../utils/wsFrame';
 import { QrpcCancelAckMessageV2, QrpcCallMeta } from '../wsProtocol';
@@ -102,11 +102,17 @@ export declare class WebSocketChannel implements QrpcClientTransport {
     /** Register a handler for server-initiated streams. */
     onStream(handler: (stream: QrpcClientStream) => void): void;
     connect(): Promise<void>;
-    send(req: rpcRequest): Promise<rpcResponse>;
+    send(req: rpcRequest, options?: QrpcSendOptions): Promise<rpcResponse>;
     /** Fire-and-forget notification (no result expected). */
     notify(method: string, args?: any[], additionID?: string): Promise<void>;
     /** Request cooperative cancellation and await the server's ack. */
     cancel(id: string, reason?: string): Promise<QrpcCancelAckMessageV2>;
+    getStats(): {
+        connected: boolean;
+        pending: number;
+        bufferedAmount: number;
+        reconnectAttempts: number;
+    };
     close(code?: number, reason?: string): void;
     private enqueueSend;
     private waitForCapacity;

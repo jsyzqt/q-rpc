@@ -1,4 +1,5 @@
-import { QrpcDispatcher, rpcResponse, rpcRequest } from './interfaces';
+import { QrpcCallContext, QrpcDispatcher, rpcResponse, rpcRequest } from './interfaces';
+import { isQrpcCallContext } from './context';
 import { QrpcError, QrpcErrorCode } from './errors';
 import { serializationError } from './utils/serializationError';
 import { checkVariableType, VariableCheckUnitType } from './utils/typeCheck';
@@ -17,9 +18,14 @@ export interface QRPCServerOptions {
     methods?: string[];
 }
 
+interface RpcStore {
+    args: any[];
+    call?: QrpcCallContext;
+}
+
 interface RpcContextStorage {
-    run<R>(store: any[], callback: () => R): R;
-    getStore(): any[] | undefined;
+    run<R>(store: RpcStore, callback: () => R): R;
+    getStore(): RpcStore | undefined;
 }
 
 // Use AsyncLocalStorage where available (Node) so the per-call context is not
@@ -45,7 +51,13 @@ try {
  * current call. Unlike the legacy `__innerRpcObjects` field this is safe to read
  * after an `await` under concurrent calls (on Node).
  */
-export const getRpcContext = (): any[] | undefined => rpcContextStorage?.getStore();
+export const getRpcContext = (): any[] | undefined => rpcContextStorage?.getStore()?.args;
+
+/**
+ * Returns the structured context (requestId/service/method/task/signal/meta) for
+ * the current call, safe to read across awaits (on Node).
+ */
+export const getRpcCallContext = (): QrpcCallContext | undefined => rpcContextStorage?.getStore()?.call;
 
 
 // type VariableCheckListType = {
@@ -145,7 +157,7 @@ export class qRPCServer<T> implements QrpcDispatcher {
         Object.defineProperty(this.registerService, '__innerRpcObjects', {
             configurable: true,
             enumerable: false,
-            get: () => rpcContextStorage?.getStore() ?? [],
+            get: () => rpcContextStorage?.getStore()?.args ?? [],
             set: () => { /* context is provided through AsyncLocalStorage */ },
         });
     }
@@ -242,14 +254,16 @@ export class qRPCServer<T> implements QrpcDispatcher {
             for (let methodName of this.serviceMethods) {
                 if (methodName === reqData.method) {
                     try {
-                        const context = [...args];
+                        const call = args.find(isQrpcCallContext);
+                        const contextArgs = args.filter((arg: any) => !isQrpcCallContext(arg));
+                        const store: RpcStore = { args: contextArgs, call };
                         const invoke = async () => {
                             // Legacy field; backed by AsyncLocalStorage on Node.
-                            this.registerService.__innerRpcObjects = context;
+                            this.registerService.__innerRpcObjects = contextArgs;
                             return await Reflect.apply(this.registerService[methodName], this.registerService, [...reqData.args]) as any
                         };
                         const re = rpcContextStorage
-                            ? await rpcContextStorage.run(context, invoke)
+                            ? await rpcContextStorage.run(store, invoke)
                             : await invoke();
                         return {
                             isErr: false,

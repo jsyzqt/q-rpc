@@ -1,7 +1,8 @@
-import { rpcCallback, rpcRequest, rpcResponse, QrpcChannel, QrpcClientTransport } from './interfaces';
+import { rpcCallback, rpcRequest, rpcResponse, QrpcChannel, QrpcClientTransport, QrpcSendOptions } from './interfaces';
 
 import { qRPCServer } from './remote';
 import { QrpcError, QrpcErrorCode } from './errors';
+import { QrpcTaskService, QRPC_TASK_SERVICE } from './tasks';
 import { getUniqueID } from './utils/random-id';
 import { serializationError } from './utils/serializationError';
 
@@ -13,7 +14,7 @@ export class Qrpclient {
         this.rpcChannel = rpcChannel;
     }
 
-    public async remoteCall(method: string, args: any[], additionID: string): Promise<rpcCallback> {
+    public async remoteCall(method: string, args: any[], additionID: string, options?: QrpcSendOptions): Promise<rpcCallback> {
 
         const reqData: rpcRequest = {
             mjRPCClient: this.rpcClientVersion,
@@ -25,7 +26,7 @@ export class Qrpclient {
 
         let data: rpcResponse;
         try {
-            data = await this.rpcChannel.send(reqData);
+            data = await this.rpcChannel.send(reqData, options);
         } catch (e) {
             const error = e instanceof QrpcError
                 ? e.toInfo()
@@ -52,6 +53,7 @@ export class Qrpclient {
             },
             remote: data,
             request: reqData,
+            taskId: data.taskId,
         };
 
         if (data == undefined || typeof data.isErr !== 'boolean') {
@@ -158,6 +160,53 @@ export class QrpcClientFactory {
     }
 
     public load<T>(): T {
+        return this.createProxy<T>(this.additionID);
+    }
+
+    /** Load a proxy bound to a different additionID (e.g. the task service). */
+    public loadFor<T>(additionID: string): T {
+        return this.createProxy<T>(additionID);
+    }
+
+    /** Convenience proxy for the built-in task service. */
+    public tasks(): Remote<QrpcTaskService> {
+        return this.createProxy<Remote<QrpcTaskService>>(QRPC_TASK_SERVICE);
+    }
+
+    /** Typed single call with per-call task/idempotency options. */
+    public async call<T = any>(method: string, args: any[] = [], options?: QrpcSendOptions): Promise<T> {
+        const res = await this.client.remoteCall(method, args, this.additionID, options);
+        if (!res.isErr) {
+            return res.data as T;
+        }
+        throw this.toError(res);
+    }
+
+    /** Like call(), but also returns the task id when task semantics are used. */
+    public async callTask<T = any>(
+        method: string,
+        args: any[] = [],
+        options?: QrpcSendOptions,
+    ): Promise<{ taskId?: string; data: T }> {
+        const res = await this.client.remoteCall(method, args, this.additionID, options);
+        if (!res.isErr) {
+            return { taskId: res.taskId, data: res.data as T };
+        }
+        throw this.toError(res);
+    }
+
+    private toError(res: rpcCallback): QrpcError {
+        const info = res.remote?.error
+            ?? res.local.error
+            ?? {
+                code: QrpcErrorCode.INTERNAL_ERROR,
+                message: 'unexpect error.',
+                origin: 'local' as const,
+            };
+        return new QrpcError(info, res.request.id);
+    }
+
+    private createProxy<T>(additionID: string): T {
         const methodCache = new Map<string, (...args: any[]) => Promise<any>>();
         // These properties are touched implicitly by `await`, `console.log` and
         // `JSON.stringify`. Treating them as RPC methods would trigger bogus
@@ -179,19 +228,11 @@ export class QrpcClientFactory {
                 }
 
                 const method = async (...args: any[]) => {
-                    const res = await this.client.remoteCall(props, args, this.additionID);
+                    const res = await this.client.remoteCall(props, args, additionID);
                     if (!res.isErr) {
                         return res.data;
                     }
-
-                    const info = res.remote?.error
-                        ?? res.local.error
-                        ?? {
-                            code: QrpcErrorCode.INTERNAL_ERROR,
-                            message: 'unexpect error.',
-                            origin: 'local' as const,
-                        };
-                    throw new QrpcError(info, res.request.id);
+                    throw this.toError(res);
                 };
 
                 methodCache.set(props, method);

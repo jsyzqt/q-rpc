@@ -1,4 +1,4 @@
-import { QrpcClientTransport, QrpcPushHandler, rpcRequest, rpcResponse } from '../interfaces';
+import { QrpcClientTransport, QrpcPushHandler, QrpcSendOptions, rpcRequest, rpcResponse } from '../interfaces';
 import { QrpcError, QrpcErrorCode, QrpcErrorInfo } from '../errors';
 import { encodeFrame, decodeFrame, WsBinaryType } from '../utils/wsFrame';
 import { serializationError } from '../utils/serializationError';
@@ -196,7 +196,21 @@ export class WebSocketChannel implements QrpcClientTransport {
         return this.ensureOpen();
     }
 
-    public async send(req: rpcRequest): Promise<rpcResponse> {
+    public async send(req: rpcRequest, options?: QrpcSendOptions): Promise<rpcResponse> {
+        const meta: QrpcCallMeta = { ...(options?.meta ?? {}) };
+        if (this.requestTimeout > 0) {
+            meta.timeout = this.requestTimeout;
+        }
+        if (options?.taskId !== undefined) {
+            meta.taskId = options.taskId;
+        }
+        if (options?.idempotencyKey !== undefined) {
+            meta.idempotencyKey = options.idempotencyKey;
+        }
+        if (options?.deadline !== undefined) {
+            meta.deadline = options.deadline;
+        }
+
         const message: QrpcCallMessageV2 = {
             v: QRPC_PROTOCOL_VERSION,
             type: 'call',
@@ -204,7 +218,7 @@ export class WebSocketChannel implements QrpcClientTransport {
             service: req.additionID,
             method: req.method,
             args: req.args,
-            meta: this.requestTimeout > 0 ? { timeout: this.requestTimeout } : undefined,
+            meta: Object.keys(meta).length > 0 ? meta : undefined,
         };
         const frame = await encodeFrame(message);
 
@@ -340,6 +354,15 @@ export class WebSocketChannel implements QrpcClientTransport {
             }));
         }
         return ack;
+    }
+
+    public getStats(): { connected: boolean; pending: number; bufferedAmount: number; reconnectAttempts: number } {
+        return {
+            connected: !!this.socket && this.socket.readyState === WS_OPEN,
+            pending: this.pending.size,
+            bufferedAmount: this.socket?.bufferedAmount ?? 0,
+            reconnectAttempts: this.reconnectAttempts,
+        };
     }
 
     public close(code?: number, reason?: string): void {

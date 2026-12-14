@@ -49,7 +49,7 @@
     "scripts": {
         "typecheck": "node scripts/tsc.mjs -p tsconfig.test.json --noEmit",
         "pretest": "npm run build",
-        "test": "npm run typecheck && tsx src/test/rpc.test.ts && tsx src/test/ws.test.ts && tsx src/test/ws-v2.test.ts && tsx src/test/transport.test.ts && tsx src/test/p0.test.ts && tsx src/test/p1.test.ts && tsx src/test/p2.test.ts && tsx src/test/p3.test.ts && tsx src/test/p4.test.ts && tsx src/test/channels.test.ts && tsx src/test/entries.test.ts && tsx src/test/browser-entry.test.ts && tsx src/test/types.test.ts",
+        "test": "npm run typecheck && tsx src/test/rpc.test.ts && tsx src/test/ws.test.ts && tsx src/test/ws-v2.test.ts && tsx src/test/tasks.test.ts && tsx src/test/transport.test.ts && tsx src/test/p0.test.ts && tsx src/test/p1.test.ts && tsx src/test/p2.test.ts && tsx src/test/p3.test.ts && tsx src/test/p4.test.ts && tsx src/test/channels.test.ts && tsx src/test/entries.test.ts && tsx src/test/browser-entry.test.ts && tsx src/test/types.test.ts",
         "build": "node scripts/tsc.mjs && node scripts/build-esm.mjs",
         "prepack": "npm run build"
     },

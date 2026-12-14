@@ -1,4 +1,4 @@
-import { QrpcDispatcher, rpcResponse, rpcRequest } from './interfaces';
+import { QrpcCallContext, QrpcDispatcher, rpcResponse, rpcRequest } from './interfaces';
 export interface QRPCServerOptions {
     /**
      * When provided, requests whose `mjRPCClient` is not in this list are
@@ -18,6 +18,11 @@ export interface QRPCServerOptions {
  * after an `await` under concurrent calls (on Node).
  */
 export declare const getRpcContext: () => any[] | undefined;
+/**
+ * Returns the structured context (requestId/service/method/task/signal/meta) for
+ * the current call, safe to read across awaits (on Node).
+ */
+export declare const getRpcCallContext: () => QrpcCallContext | undefined;
 export declare class qRPCServer<T> implements QrpcDispatcher {
     private readonly registerService;
     private readonly serviceMethods;

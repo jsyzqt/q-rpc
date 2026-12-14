@@ -1,6 +1,7 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.qRPCServer = exports.getRpcContext = void 0;
+exports.qRPCServer = exports.getRpcCallContext = exports.getRpcContext = void 0;
+const context_1 = require("./context");
 const errors_1 = require("./errors");
 const serializationError_1 = require("./utils/serializationError");
 const typeCheck_1 = require("./utils/typeCheck");
@@ -27,8 +28,14 @@ catch (e) {
  * current call. Unlike the legacy `__innerRpcObjects` field this is safe to read
  * after an `await` under concurrent calls (on Node).
  */
-const getRpcContext = () => rpcContextStorage === null || rpcContextStorage === void 0 ? void 0 : rpcContextStorage.getStore();
+const getRpcContext = () => { var _a; return (_a = rpcContextStorage === null || rpcContextStorage === void 0 ? void 0 : rpcContextStorage.getStore()) === null || _a === void 0 ? void 0 : _a.args; };
 exports.getRpcContext = getRpcContext;
+/**
+ * Returns the structured context (requestId/service/method/task/signal/meta) for
+ * the current call, safe to read across awaits (on Node).
+ */
+const getRpcCallContext = () => { var _a; return (_a = rpcContextStorage === null || rpcContextStorage === void 0 ? void 0 : rpcContextStorage.getStore()) === null || _a === void 0 ? void 0 : _a.call; };
+exports.getRpcCallContext = getRpcCallContext;
 // type VariableCheckListType = {
 //     name: string,
 //     type: 'string' | 'number' | 'array',
@@ -114,7 +121,7 @@ class qRPCServer {
         Object.defineProperty(this.registerService, '__innerRpcObjects', {
             configurable: true,
             enumerable: false,
-            get: () => { var _a; return (_a = rpcContextStorage === null || rpcContextStorage === void 0 ? void 0 : rpcContextStorage.getStore()) !== null && _a !== void 0 ? _a : []; },
+            get: () => { var _a; var _b; return (_b = (_a = rpcContextStorage === null || rpcContextStorage === void 0 ? void 0 : rpcContextStorage.getStore()) === null || _a === void 0 ? void 0 : _a.args) !== null && _b !== void 0 ? _b : []; },
             set: () => { },
         });
     }
@@ -208,14 +215,16 @@ class qRPCServer {
         for (let methodName of this.serviceMethods) {
             if (methodName === reqData.method) {
                 try {
-                    const context = [...args];
+                    const call = args.find(context_1.isQrpcCallContext);
+                    const contextArgs = args.filter((arg) => !(0, context_1.isQrpcCallContext)(arg));
+                    const store = { args: contextArgs, call };
                     const invoke = async () => {
                         // Legacy field; backed by AsyncLocalStorage on Node.
-                        this.registerService.__innerRpcObjects = context;
+                        this.registerService.__innerRpcObjects = contextArgs;
                         return await Reflect.apply(this.registerService[methodName], this.registerService, [...reqData.args]);
                     };
                     const re = rpcContextStorage
-                        ? await rpcContextStorage.run(context, invoke)
+                        ? await rpcContextStorage.run(store, invoke)
                         : await invoke();
                     return {
                         isErr: false,

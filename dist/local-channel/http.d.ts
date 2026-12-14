@@ -1,4 +1,4 @@
-import { rpcRequest, rpcResponse, QrpcChannel, QrpcClientTransport } from '../interfaces';
+import { rpcRequest, rpcResponse, QrpcChannel, QrpcClientTransport, QrpcSendOptions } from '../interfaces';
 import { AxiosRequestConfig } from 'axios';
 import { DummyProtocol } from './dummyProtocol';
 /**
@@ -13,12 +13,13 @@ export declare class AxoisChannel implements QrpcClientTransport {
     readonly type: 'http';
     readonly supportsServerPush = false;
     constructor(remotePath: string, postMode?: 'json' | 'multipart', axiosOptions?: AxiosRequestConfig | undefined);
-    send(req: rpcRequest): Promise<rpcResponse>;
+    send(req: rpcRequest, options?: QrpcSendOptions): Promise<rpcResponse>;
+    private buildCallHeaders;
     private parseResponse;
 }
 export declare class dummyChannel implements QrpcChannel {
     private readonly dummyProtocol;
     constructor(dummyProtocol: DummyProtocol);
-    send(req: rpcRequest): Promise<rpcResponse>;
+    send(req: rpcRequest, options?: QrpcSendOptions): Promise<rpcResponse>;
 }
 //# sourceMappingURL=http.d.ts.map

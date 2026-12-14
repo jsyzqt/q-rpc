@@ -1,9 +1,10 @@
 import { QrpcDispatcher, QrpcServerTransport } from '../interfaces';
-import { QrpcParser, QrpcBodyParserOptions, QrpcMultipartOptions, QrpcRequestHandler } from './qrpcParser';
+import { QrpcParser, QrpcBodyParserOptions, QrpcMultipartOptions, QrpcParserDispatchOptions, QrpcRequestHandler } from './qrpcParser';
 
 export interface HttpServerTransportOptions {
     bodyParserOptions?: QrpcBodyParserOptions;
     multerOptions?: QrpcMultipartOptions;
+    dispatchOptions?: QrpcParserDispatchOptions;
 }
 
 /**
@@ -17,7 +18,7 @@ export class HttpServerTransport<T> implements QrpcServerTransport<T> {
     public readonly middleware: QrpcRequestHandler[];
 
     constructor(qrpcServer: QrpcDispatcher, options: HttpServerTransportOptions = {}) {
-        this.middleware = QrpcParser.rpc(qrpcServer, options.bodyParserOptions, options.multerOptions);
+        this.middleware = QrpcParser.rpc(qrpcServer, options.bodyParserOptions, options.multerOptions, options.dispatchOptions);
     }
 
     public close(callback?: (err?: Error) => void): void {

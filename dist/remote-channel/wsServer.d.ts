@@ -2,6 +2,8 @@ import type { Server as HttpServer, IncomingMessage } from 'http';
 import { WebSocketServer, WebSocket } from 'ws';
 import { QrpcDispatcher, rpcResponse } from '../interfaces';
 import { QrpcErrorInfo } from '../errors';
+import type { QrpcTaskRegistry } from '../tasks';
+import { QrpcMetrics } from '../metrics';
 import { QrpcCallMeta } from '../wsProtocol';
 export interface QrpcWsVerifyInfo {
     origin: string | undefined;
@@ -31,6 +33,10 @@ export interface QrpcWsServerOptions {
     maxConcurrentCalls?: number;
     /** Server-initiated heartbeat interval in ms (0 = disabled). Default 0. */
     heartbeatInterval?: number;
+    /** Enable task/idempotency semantics for calls. */
+    taskRegistry?: QrpcTaskRegistry;
+    /** Optional metrics sink for dispatch/connection events. */
+    metrics?: QrpcMetrics;
 }
 export interface QrpcStreamWriter {
     readonly id: string;
@@ -70,6 +76,8 @@ export declare class QrpcWsServer<T> {
     private readonly maxPendingPushes;
     private readonly maxConcurrentCalls;
     private readonly heartbeatInterval;
+    private readonly taskRegistry?;
+    private readonly metrics?;
     constructor(qrpcServer: QrpcDispatcher, options?: QrpcWsServerOptions);
     private verifyHandshake;
     private isOriginAllowed;
@@ -80,6 +88,13 @@ export declare class QrpcWsServer<T> {
     /** Push a call to every connected client. Rejected pushes become error responses. */
     broadcast(method: string, args?: any[], additionID?: string): Promise<rpcResponse[]>;
     close(callback?: (err?: Error) => void): void;
+    getStats(): {
+        connections: number;
+        inflight: number;
+        pendingPushes: number;
+        streams: number;
+    };
+    private emitConnectionGauge;
     private onConnection;
     private startServerHeartbeat;
     private handleMessage;

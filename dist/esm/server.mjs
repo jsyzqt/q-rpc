@@ -5,6 +5,19 @@ var __require = /* @__PURE__ */ ((x) => typeof require !== "undefined" ? require
   throw Error('Dynamic require of "' + x + '" is not supported');
 });
 
+// src/context.ts
+var CALL_CONTEXT_MARKER = /* @__PURE__ */ Symbol("qrpc.callContext");
+var markCallContext = (context) => {
+  Object.defineProperty(context, CALL_CONTEXT_MARKER, {
+    value: true,
+    enumerable: false
+  });
+  return context;
+};
+var isQrpcCallContext = (value) => {
+  return !!value && typeof value === "object" && value[CALL_CONTEXT_MARKER] === true;
+};
+
 // src/errors.ts
 var QrpcErrorCode = {
   INVALID_REQUEST: 1e3,
@@ -13,6 +26,10 @@ var QrpcErrorCode = {
   SERVICE_NOT_FOUND: 1003,
   DUPLICATE_REQUEST_ID: 1004,
   CANCELLED: 1005,
+  TASK_NOT_FOUND: 1006,
+  TASK_EXPIRED: 1007,
+  TASK_NOT_CANCELLABLE: 1008,
+  TASK_IN_PROGRESS: 1009,
   UNAUTHORIZED: 2e3,
   FORBIDDEN: 2001,
   TIMEOUT: 3e3,
@@ -49,6 +66,13 @@ var httpStatusForError = (code) => {
     case QrpcErrorCode.UNSUPPORTED_VERSION:
       return 400;
     case QrpcErrorCode.CANCELLED:
+      return 409;
+    case QrpcErrorCode.TASK_NOT_FOUND:
+      return 404;
+    case QrpcErrorCode.TASK_EXPIRED:
+      return 410;
+    case QrpcErrorCode.TASK_NOT_CANCELLABLE:
+    case QrpcErrorCode.TASK_IN_PROGRESS:
       return 409;
     case QrpcErrorCode.METHOD_NOT_FOUND:
     case QrpcErrorCode.SERVICE_NOT_FOUND:
@@ -163,7 +187,8 @@ try {
 } catch (e) {
   rpcContextStorage = void 0;
 }
-var getRpcContext = () => rpcContextStorage?.getStore();
+var getRpcContext = () => rpcContextStorage?.getStore()?.args;
+var getRpcCallContext = () => rpcContextStorage?.getStore()?.call;
 var qRPCServer = class {
   constructor(registerService, options = {}) {
     this.registerService = registerService;
@@ -233,7 +258,7 @@ var qRPCServer = class {
     Object.defineProperty(this.registerService, "__innerRpcObjects", {
       configurable: true,
       enumerable: false,
-      get: () => rpcContextStorage?.getStore() ?? [],
+      get: () => rpcContextStorage?.getStore()?.args ?? [],
       set: () => {
       }
     });
@@ -322,12 +347,14 @@ var qRPCServer = class {
     for (let methodName of this.serviceMethods) {
       if (methodName === reqData.method) {
         try {
-          const context = [...args];
+          const call = args.find(isQrpcCallContext);
+          const contextArgs = args.filter((arg) => !isQrpcCallContext(arg));
+          const store = { args: contextArgs, call };
           const invoke = async () => {
-            this.registerService.__innerRpcObjects = context;
+            this.registerService.__innerRpcObjects = contextArgs;
             return await Reflect.apply(this.registerService[methodName], this.registerService, [...reqData.args]);
           };
-          const re = rpcContextStorage ? await rpcContextStorage.run(context, invoke) : await invoke();
+          const re = rpcContextStorage ? await rpcContextStorage.run(store, invoke) : await invoke();
           return {
             isErr: false,
             remoteReturned: re
@@ -355,6 +382,419 @@ var qRPCServer = class {
         message: "No specified Method.",
         origin: "remote"
       }
+    };
+  }
+};
+
+// src/utils/random-id.ts
+var counter = 0;
+var instanceId = Math.random().toString(36).slice(2, 10) || "inst";
+var MAX_COUNTER = 2147483647;
+var getUniqueID = () => {
+  counter = counter >= MAX_COUNTER ? 1 : counter + 1;
+  return `${Date.now().toString(36)}-${counter.toString(36)}-${instanceId}`;
+};
+
+// src/tasks.ts
+var QRPC_TASK_SERVICE = "__qrpc_task";
+var SequentialTaskIdGenerator = class {
+  next() {
+    return `task_${getUniqueID()}`;
+  }
+};
+var InMemoryTaskStore = class {
+  constructor() {
+    this.tasks = /* @__PURE__ */ new Map();
+    this.idempotency = /* @__PURE__ */ new Map();
+  }
+  begin(record) {
+    if (this.tasks.has(record.taskId)) {
+      return { created: false, record: this.tasks.get(record.taskId) };
+    }
+    if (record.idempotencyKey) {
+      const existingId = this.idempotency.get(record.idempotencyKey);
+      if (existingId && this.tasks.has(existingId)) {
+        return { created: false, record: this.tasks.get(existingId) };
+      }
+    }
+    this.tasks.set(record.taskId, record);
+    if (record.idempotencyKey) {
+      this.idempotency.set(record.idempotencyKey, record.taskId);
+    }
+    return { created: true, record };
+  }
+  get(taskId) {
+    return this.tasks.get(taskId);
+  }
+  update(taskId, patch) {
+    const record = this.tasks.get(taskId);
+    if (!record) {
+      return;
+    }
+    Object.assign(record, patch, { updatedAt: Date.now() });
+  }
+  delete(taskId) {
+    const record = this.tasks.get(taskId);
+    this.tasks.delete(taskId);
+    if (record?.idempotencyKey) {
+      this.idempotency.delete(record.idempotencyKey);
+    }
+  }
+  findByIdempotencyKey(key) {
+    const taskId = this.idempotency.get(key);
+    return taskId ? this.tasks.get(taskId) : void 0;
+  }
+  purgeExpired(now = Date.now()) {
+    for (const [taskId, record] of this.tasks) {
+      if (record.expiresAt !== void 0 && record.expiresAt <= now) {
+        this.tasks.delete(taskId);
+        if (record.idempotencyKey) {
+          this.idempotency.delete(record.idempotencyKey);
+        }
+      }
+    }
+  }
+};
+var isTerminal = (status) => {
+  return status === "succeeded" || status === "failed" || status === "cancelled" || status === "expired";
+};
+var delay = (ms) => new Promise((resolve) => {
+  setTimeout(resolve, ms);
+});
+var QrpcTaskRegistry = class {
+  constructor(options = {}) {
+    this.inflight = /* @__PURE__ */ new Map();
+    this.store = options.store ?? new InMemoryTaskStore();
+    this.idGenerator = options.idGenerator ?? new SequentialTaskIdGenerator();
+    this.taskTtlMs = options.taskTtlMs ?? 5 * 60 * 1e3;
+    this.defaultWaitTimeoutMs = options.defaultWaitTimeoutMs ?? 3e4;
+    this.pollIntervalMs = options.pollIntervalMs ?? 25;
+  }
+  get taskStore() {
+    return this.store;
+  }
+  async execute(request, call, executor) {
+    const now = Date.now();
+    const idempotencyKey = call.idempotencyKey;
+    const owner = call.user?.id ?? call.meta?.owner;
+    let existing;
+    if (idempotencyKey && this.store.findByIdempotencyKey) {
+      existing = await this.store.findByIdempotencyKey(idempotencyKey);
+    } else if (call.taskId) {
+      existing = await this.store.get(call.taskId);
+    }
+    if (existing) {
+      call.taskId = existing.taskId;
+      return this.replayOrWait(existing, call);
+    }
+    const taskId = call.taskId ?? await this.idGenerator.next({
+      service: call.service,
+      method: call.method,
+      idempotencyKey,
+      meta: call.meta
+    });
+    const record = {
+      taskId,
+      idempotencyKey,
+      service: call.service,
+      method: call.method,
+      status: "queued",
+      createdAt: now,
+      updatedAt: now,
+      meta: call.meta,
+      owner
+    };
+    const begun = await this.store.begin(record);
+    if (!begun.created) {
+      call.taskId = begun.record.taskId;
+      return this.replayOrWait(begun.record, call);
+    }
+    call.taskId = record.taskId;
+    const controller = new AbortController();
+    this.inflight.set(record.taskId, { controller });
+    const externalSignal = call.signal;
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        controller.abort();
+      } else {
+        externalSignal.addEventListener("abort", () => controller.abort());
+      }
+    }
+    call.signal = controller.signal;
+    try {
+      await this.store.update(record.taskId, { status: "running" });
+      const response = await executor();
+      if (controller.signal.aborted) {
+        const error = {
+          code: QrpcErrorCode.CANCELLED,
+          message: "Task cancelled.",
+          origin: "remote"
+        };
+        await this.finish(record.taskId, "cancelled", { error });
+        return { isErr: true, error };
+      }
+      if (response.isErr) {
+        await this.finish(record.taskId, "failed", { error: response.error });
+      } else {
+        await this.finish(record.taskId, "succeeded", { result: response.remoteReturned });
+      }
+      return response;
+    } catch (e) {
+      const error = e instanceof QrpcError ? e.toInfo() : {
+        code: QrpcErrorCode.INTERNAL_ERROR,
+        message: e?.message ?? "Task failed.",
+        origin: "remote"
+      };
+      await this.finish(record.taskId, "failed", { error });
+      return { isErr: true, error };
+    } finally {
+      this.inflight.delete(record.taskId);
+      if (this.store.purgeExpired) {
+        await this.store.purgeExpired();
+      }
+    }
+  }
+  async replayOrWait(record, call) {
+    if (record.status === "succeeded") {
+      return { isErr: false, remoteReturned: record.result };
+    }
+    if (record.status === "failed") {
+      return { isErr: true, error: record.error };
+    }
+    if (record.status === "cancelled" || record.status === "expired") {
+      return {
+        isErr: true,
+        error: record.error ?? {
+          code: record.status === "expired" ? QrpcErrorCode.TASK_EXPIRED : QrpcErrorCode.CANCELLED,
+          message: `Task ${record.status}.`,
+          origin: "remote"
+        }
+      };
+    }
+    const waited = await this.wait(record.taskId, this.waitTimeout(call));
+    return waited.status === "succeeded" ? { isErr: false, remoteReturned: waited.result } : {
+      isErr: true,
+      error: waited.error ?? {
+        code: QrpcErrorCode.INTERNAL_ERROR,
+        message: `Task ${waited.status}.`,
+        origin: "remote"
+      }
+    };
+  }
+  waitTimeout(call) {
+    if (call.deadline !== void 0) {
+      return Math.max(1, call.deadline - Date.now());
+    }
+    return this.defaultWaitTimeoutMs;
+  }
+  async finish(taskId, status, patch) {
+    await this.store.update(taskId, {
+      status,
+      expiresAt: Date.now() + this.taskTtlMs,
+      ...patch
+    });
+  }
+  async get(taskId, owner) {
+    if (this.store.purgeExpired) {
+      await this.store.purgeExpired();
+    }
+    const record = await this.store.get(taskId);
+    if (!record) {
+      return void 0;
+    }
+    this.checkOwner(record, owner);
+    if (record.expiresAt !== void 0 && record.expiresAt <= Date.now()) {
+      return { ...record, status: "expired" };
+    }
+    return record;
+  }
+  async getByIdempotencyKey(key, owner) {
+    if (!this.store.findByIdempotencyKey) {
+      return void 0;
+    }
+    const record = await this.store.findByIdempotencyKey(key);
+    if (!record) {
+      return void 0;
+    }
+    this.checkOwner(record, owner);
+    return record;
+  }
+  async cancel(taskId, owner) {
+    const record = await this.get(taskId, owner);
+    if (!record) {
+      throw new QrpcError({
+        code: QrpcErrorCode.TASK_NOT_FOUND,
+        message: `Task '${taskId}' not found.`,
+        origin: "remote"
+      });
+    }
+    if (isTerminal(record.status)) {
+      return record;
+    }
+    const inflight = this.inflight.get(taskId);
+    if (inflight) {
+      inflight.controller.abort();
+    }
+    const error = {
+      code: QrpcErrorCode.CANCELLED,
+      message: "Task cancelled.",
+      origin: "remote"
+    };
+    await this.finish(taskId, "cancelled", { error });
+    return await this.store.get(taskId);
+  }
+  async wait(taskId, timeoutMs) {
+    const waitMs = timeoutMs ?? this.defaultWaitTimeoutMs;
+    const deadline = Date.now() + waitMs;
+    while (true) {
+      if (this.store.purgeExpired) {
+        await this.store.purgeExpired();
+      }
+      const record = await this.store.get(taskId);
+      if (!record) {
+        throw new QrpcError({
+          code: QrpcErrorCode.TASK_NOT_FOUND,
+          message: `Task '${taskId}' not found.`,
+          origin: "remote"
+        });
+      }
+      if (record.expiresAt !== void 0 && record.expiresAt <= Date.now()) {
+        return { ...record, status: "expired" };
+      }
+      if (isTerminal(record.status)) {
+        return record;
+      }
+      if (Date.now() >= deadline) {
+        throw new QrpcError({
+          code: QrpcErrorCode.TIMEOUT,
+          message: `Task '${taskId}' wait timeout after ${waitMs}ms.`,
+          origin: "remote"
+        });
+      }
+      await delay(this.pollIntervalMs);
+    }
+  }
+  checkOwner(record, owner) {
+    if (record.owner !== void 0 && owner !== void 0 && record.owner !== owner) {
+      throw new QrpcError({
+        code: QrpcErrorCode.FORBIDDEN,
+        message: "Task does not belong to this caller.",
+        origin: "remote"
+      });
+    }
+  }
+};
+var QrpcTaskService = class {
+  constructor(registry) {
+    this.registry = registry;
+  }
+  async get(taskId) {
+    const record = await this.registry.get(taskId, this.owner());
+    if (!record) {
+      throw new QrpcError({
+        code: QrpcErrorCode.TASK_NOT_FOUND,
+        message: `Task '${taskId}' not found.`,
+        origin: "remote"
+      });
+    }
+    return record;
+  }
+  async getByIdempotencyKey(idempotencyKey) {
+    const record = await this.registry.getByIdempotencyKey(idempotencyKey, this.owner());
+    if (!record) {
+      throw new QrpcError({
+        code: QrpcErrorCode.TASK_NOT_FOUND,
+        message: `Task for idempotency key '${idempotencyKey}' not found.`,
+        origin: "remote"
+      });
+    }
+    return record;
+  }
+  async cancel(taskId) {
+    return this.registry.cancel(taskId, this.owner());
+  }
+  async wait(taskId, timeoutMs) {
+    return this.registry.wait(taskId, timeoutMs);
+  }
+  owner() {
+    const call = getRpcCallContext();
+    return call?.user?.id ?? call?.meta?.owner;
+  }
+};
+
+// src/metrics.ts
+var QrpcMetricName = {
+  CALL_TOTAL: "qrpc_call_total",
+  CALL_DURATION_MS: "qrpc_call_duration_ms",
+  CALL_ERRORS_TOTAL: "qrpc_call_errors_total",
+  CONNECTIONS_TOTAL: "qrpc_connections_total",
+  CONNECTIONS: "qrpc_connections",
+  INFLIGHT_CALLS: "qrpc_inflight_calls",
+  PENDING_CALLS: "qrpc_pending_calls",
+  TASKS: "qrpc_tasks"
+};
+var metricKey = (name, labels) => {
+  if (!labels) {
+    return name;
+  }
+  const parts = Object.keys(labels).sort().map((key) => `${key}=${labels[key]}`);
+  return parts.length > 0 ? `${name}{${parts.join(",")}}` : name;
+};
+var percentile = (sorted, p) => {
+  if (sorted.length === 0) {
+    return 0;
+  }
+  const index = Math.min(sorted.length - 1, Math.ceil(p / 100 * sorted.length) - 1);
+  return sorted[index];
+};
+var QrpcMetricsRegistry = class {
+  constructor() {
+    this.counters = /* @__PURE__ */ new Map();
+    this.gauges = /* @__PURE__ */ new Map();
+    this.histogramValues = /* @__PURE__ */ new Map();
+  }
+  onMetric(event) {
+    const key = metricKey(event.name, event.labels);
+    switch (event.type) {
+      case "counter":
+        this.counters.set(key, (this.counters.get(key) ?? 0) + event.value);
+        return;
+      case "gauge":
+        this.gauges.set(key, event.value);
+        return;
+      case "histogram": {
+        const values = this.histogramValues.get(key) ?? [];
+        values.push(event.value);
+        if (values.length > 1e4) {
+          values.shift();
+        }
+        this.histogramValues.set(key, values);
+        return;
+      }
+      default:
+        return;
+    }
+  }
+  snapshot() {
+    const histograms = {};
+    for (const [key, values] of this.histogramValues) {
+      const sorted = [...values].sort((a, b) => a - b);
+      const sum = sorted.reduce((acc, value) => acc + value, 0);
+      histograms[key] = {
+        count: sorted.length,
+        min: sorted[0] ?? 0,
+        max: sorted[sorted.length - 1] ?? 0,
+        sum,
+        avg: sorted.length > 0 ? sum / sorted.length : 0,
+        p50: percentile(sorted, 50),
+        p95: percentile(sorted, 95),
+        p99: percentile(sorted, 99)
+      };
+    }
+    return {
+      counters: Object.fromEntries(this.counters),
+      gauges: Object.fromEntries(this.gauges),
+      histograms
     };
   }
 };
@@ -421,13 +861,78 @@ var rpcErrorResponse = (e, errMsg = "Error occours when handling request data.")
     }
   };
 };
-var dispatchRequest = async (qrpcServer, request, ...context) => {
+var dispatchCall = async (qrpcServer, request, options = {}) => {
+  const call = {
+    requestId: request.id,
+    service: request.additionID,
+    method: request.method,
+    transport: options.transport ?? "unknown",
+    taskId: options.taskId,
+    idempotencyKey: options.idempotencyKey,
+    deadline: options.deadline,
+    signal: options.signal,
+    meta: options.meta,
+    user: options.user,
+    startedAt: Date.now()
+  };
+  const execute = async () => {
+    try {
+      qrpcServer.checkRequestType(request);
+      return await qrpcServer.parseMethod(request, ...options.extra ?? [], markCallContext(call));
+    } catch (e) {
+      return rpcErrorResponse(e);
+    }
+  };
+  const useTask = !!options.taskRegistry && (options.idempotencyKey !== void 0 || options.taskId !== void 0 || options.meta?.task === true);
+  const started = Date.now();
+  let response;
   try {
-    qrpcServer.checkRequestType(request);
-    return await qrpcServer.parseMethod(request, ...context);
+    response = useTask ? await options.taskRegistry.execute(request, call, execute) : await execute();
   } catch (e) {
-    return rpcErrorResponse(e);
+    response = rpcErrorResponse(e);
   }
+  if (call.taskId !== void 0) {
+    response.taskId = call.taskId;
+  }
+  if (options.metrics) {
+    const labels = {
+      transport: call.transport,
+      service: call.service,
+      method: call.method
+    };
+    const now = Date.now();
+    options.metrics.onMetric?.({
+      name: QrpcMetricName.CALL_TOTAL,
+      type: "counter",
+      value: 1,
+      labels,
+      timestamp: started
+    });
+    options.metrics.onMetric?.({
+      name: QrpcMetricName.CALL_DURATION_MS,
+      type: "histogram",
+      value: now - started,
+      labels,
+      timestamp: now
+    });
+    if (response.isErr) {
+      options.metrics.onMetric?.({
+        name: QrpcMetricName.CALL_ERRORS_TOTAL,
+        type: "counter",
+        value: 1,
+        labels: {
+          ...labels,
+          code: String(response.error?.code ?? ""),
+          origin: response.error?.origin ?? ""
+        },
+        timestamp: now
+      });
+    }
+  }
+  return response;
+};
+var dispatchRequest = async (qrpcServer, request, ...context) => {
+  return dispatchCall(qrpcServer, request, { extra: context });
 };
 
 // src/remote-channel/qrpcParser.ts
@@ -435,15 +940,6 @@ import { Readable } from "stream";
 import bodyParser from "body-parser";
 import asyncHandler from "express-async-handler";
 import multer from "multer";
-
-// src/utils/random-id.ts
-var counter = 0;
-var instanceId = Math.random().toString(36).slice(2, 10) || "inst";
-var MAX_COUNTER = 2147483647;
-var getUniqueID = () => {
-  counter = counter >= MAX_COUNTER ? 1 : counter + 1;
-  return `${Date.now().toString(36)}-${counter.toString(36)}-${instanceId}`;
-};
 
 // src/utils/binaryCodec.ts
 var BINARY_PLACEHOLDER_PREFIX = "__qrpc_binary_data_id_";
@@ -835,9 +1331,31 @@ var respond = async (res, rpcRes) => {
   });
   stream.pipe(res);
 };
-var runMethods = async (qrpcServer, req, res, rpcReq) => {
-  const re = await dispatchRequest(qrpcServer, rpcReq, req, res);
-  await respond(res, re);
+var runMethods = async (qrpcServer, req, res, rpcReq, dispatchOptions) => {
+  const headers = req.headers ?? {};
+  const idempotencyKey = headers["x-qrpc-idempotency-key"];
+  const taskId = headers["x-qrpc-task-id"];
+  const deadlineHeader = headers["x-qrpc-deadline"];
+  const metaHeader = headers["x-qrpc-meta"];
+  let meta;
+  if (metaHeader) {
+    try {
+      meta = JSON.parse(String(metaHeader));
+    } catch (e) {
+      meta = void 0;
+    }
+  }
+  const response = await dispatchCall(qrpcServer, rpcReq, {
+    transport: "http",
+    extra: [req, res],
+    idempotencyKey: idempotencyKey ? String(idempotencyKey) : void 0,
+    taskId: taskId ? String(taskId) : void 0,
+    deadline: deadlineHeader ? Number(deadlineHeader) : void 0,
+    meta,
+    taskRegistry: dispatchOptions?.taskRegistry,
+    metrics: dispatchOptions?.metrics
+  });
+  await respond(res, response);
 };
 var decodeRequest = (req) => {
   if (isMultipartRequest(req)) {
@@ -863,7 +1381,7 @@ var QrpcParser = class {
    * Content-type aware middleware. Handles both `application/json` and
    * `multipart/form-data` requests, and returns binary responses as multipart.
    */
-  static rpc(qrpcServer, bodyParserOptions, multerOptions) {
+  static rpc(qrpcServer, bodyParserOptions, multerOptions, dispatchOptions) {
     return [
       createMultipartParser(multerOptions).any(),
       bodyParser.json(createBodyParserOptions(bodyParserOptions)),
@@ -880,11 +1398,11 @@ var QrpcParser = class {
           })));
           return;
         }
-        await runMethods(qrpcServer, req, res, rpcReq);
+        await runMethods(qrpcServer, req, res, rpcReq, dispatchOptions);
       })
     ];
   }
-  static rpcJson(qrpcServer, bodyParserOptions) {
+  static rpcJson(qrpcServer, bodyParserOptions, dispatchOptions) {
     return [
       bodyParser.json(createBodyParserOptions(bodyParserOptions)),
       asyncHandler(async (req, res, next) => {
@@ -900,11 +1418,11 @@ var QrpcParser = class {
           })));
           return;
         }
-        await runMethods(qrpcServer, req, res, rpcReq);
+        await runMethods(qrpcServer, req, res, rpcReq, dispatchOptions);
       })
     ];
   }
-  static rpcMultipart(qrpcServer, multerOptions) {
+  static rpcMultipart(qrpcServer, multerOptions, dispatchOptions) {
     return [
       createMultipartParser(multerOptions).any(),
       asyncHandler(async (req, res, next) => {
@@ -920,7 +1438,7 @@ var QrpcParser = class {
           })));
           return;
         }
-        await runMethods(qrpcServer, req, res, rpcReq);
+        await runMethods(qrpcServer, req, res, rpcReq, dispatchOptions);
       })
     ];
   }
@@ -931,7 +1449,7 @@ var HttpServerTransport = class {
   constructor(qrpcServer, options = {}) {
     this.type = "http";
     this.supportsServerPush = false;
-    this.middleware = QrpcParser.rpc(qrpcServer, options.bodyParserOptions, options.multerOptions);
+    this.middleware = QrpcParser.rpc(qrpcServer, options.bodyParserOptions, options.multerOptions, options.dispatchOptions);
   }
   close(callback) {
     callback?.();
@@ -1160,6 +1678,12 @@ var WsConnection = class {
       this.streams.delete(id);
     }
   }
+  get pendingCount() {
+    return this.pending.size;
+  }
+  get streamCount() {
+    return this.streams.size;
+  }
   sendRaw(message) {
     return this.send(message);
   }
@@ -1242,6 +1766,8 @@ var QrpcWsServer = class {
     this.maxPendingPushes = options.maxPendingPushes ?? 1024;
     this.maxConcurrentCalls = options.maxConcurrentCalls ?? 32;
     this.heartbeatInterval = options.heartbeatInterval ?? 0;
+    this.taskRegistry = options.taskRegistry;
+    this.metrics = options.metrics;
     if (options.wss) {
       this.wss = options.wss;
       this.ownsWss = false;
@@ -1317,6 +1843,31 @@ var QrpcWsServer = class {
       callback?.();
     }
   }
+  getStats() {
+    let inflight = 0;
+    let pendingPushes = 0;
+    let streams = 0;
+    for (const connection of this.connections.values()) {
+      inflight += connection.inflight.size;
+      pendingPushes += connection.pendingCount;
+      streams += connection.streamCount;
+    }
+    return {
+      connections: this.connections.size,
+      inflight,
+      pendingPushes,
+      streams
+    };
+  }
+  emitConnectionGauge() {
+    this.metrics?.onMetric?.({
+      name: QrpcMetricName.CONNECTIONS,
+      type: "gauge",
+      value: this.connections.size,
+      labels: { transport: "websocket" },
+      timestamp: Date.now()
+    });
+  }
   onConnection(socket, req) {
     if (!this.verifyHandshake({
       origin: req.headers.origin,
@@ -1340,12 +1891,21 @@ var QrpcWsServer = class {
       return;
     }
     this.connections.set(connection.id, connection);
+    this.metrics?.onMetric?.({
+      name: QrpcMetricName.CONNECTIONS_TOTAL,
+      type: "counter",
+      value: 1,
+      labels: { transport: "websocket" },
+      timestamp: Date.now()
+    });
+    this.emitConnectionGauge();
     socket.on("message", (data) => {
       void this.handleMessage(connection, data).catch(() => {
       });
     });
     socket.on("error", () => {
       this.connections.delete(connection.id);
+      this.emitConnectionGauge();
       connection.rejectAll(new QrpcError({
         code: QrpcErrorCode.CONNECTION_CLOSED,
         message: "Connection error.",
@@ -1354,6 +1914,7 @@ var QrpcWsServer = class {
     });
     socket.on("close", () => {
       this.connections.delete(connection.id);
+      this.emitConnectionGauge();
       connection.rejectAll(new QrpcError({
         code: QrpcErrorCode.CONNECTION_CLOSED,
         message: "Connection closed.",
@@ -1457,13 +2018,17 @@ var QrpcWsServer = class {
       id: message.id
     };
     try {
-      const response = await dispatchRequest(
-        this.qrpcServer,
-        request,
-        connection.context,
-        connection,
-        { signal: controller.signal, meta: message.meta }
-      );
+      const response = await dispatchCall(this.qrpcServer, request, {
+        transport: "websocket",
+        extra: [connection.context, connection, { signal: controller.signal, meta: message.meta }],
+        signal: controller.signal,
+        taskId: message.meta?.taskId,
+        idempotencyKey: message.meta?.idempotencyKey,
+        deadline: message.meta?.deadline,
+        meta: message.meta,
+        taskRegistry: this.taskRegistry,
+        metrics: this.metrics
+      });
       if (!controller.signal.aborted) {
         await connection.sendResult(message.id, response);
       }
@@ -1479,13 +2044,12 @@ var QrpcWsServer = class {
       additionID: message.service ?? "default",
       id: `notify_${getUniqueID()}`
     };
-    void dispatchRequest(
-      this.qrpcServer,
-      request,
-      connection.context,
-      connection,
-      { meta: message.meta, notify: true }
-    ).catch(() => void 0);
+    void dispatchCall(this.qrpcServer, request, {
+      transport: "websocket",
+      extra: [connection.context, connection, { meta: message.meta, notify: true }],
+      meta: message.meta,
+      metrics: this.metrics
+    }).catch(() => void 0);
   }
   async handleCancel(connection, message) {
     const record = connection.inflight.get(message.id);
@@ -1517,14 +2081,22 @@ function createServerTransport(qrpcServer, options) {
 }
 export {
   HttpServerTransport,
+  InMemoryTaskStore,
+  QRPC_TASK_SERVICE,
   QrpcError,
   QrpcErrorCode,
+  QrpcMetricName,
+  QrpcMetricsRegistry,
   QrpcParser,
   QrpcServiceRegistry,
+  QrpcTaskRegistry,
+  QrpcTaskService,
   QrpcWsServer,
+  SequentialTaskIdGenerator,
   qRPCServer as Server,
   createServerTransport,
   dispatchRequest,
+  getRpcCallContext,
   getRpcContext,
   httpStatusForError,
   qRPCServer,

@@ -4,6 +4,8 @@ export interface rpcResponse {
     isErr: boolean;
     remoteReturned?: any;
     error?: QrpcErrorInfo;
+    /** Present when the call was executed through a task registry. */
+    taskId?: string;
 }
 
 export interface rpcRequest {
@@ -25,10 +27,40 @@ export interface rpcCallback {
     remote?: rpcResponse;
     request: rpcRequest;
     data?: any;
+    taskId?: string;
 }
 
 export interface QrpcChannel {
-    send(request: rpcRequest): Promise<rpcResponse>;
+    send(request: rpcRequest, options?: QrpcSendOptions): Promise<rpcResponse>;
+}
+
+export interface QrpcAbortSignalLike {
+    readonly aborted: boolean;
+    addEventListener(type: 'abort', listener: () => void): void;
+    removeEventListener(type: 'abort', listener: () => void): void;
+}
+
+/** Per-call options that travel with the request (task/idempotency/deadline/meta). */
+export interface QrpcSendOptions {
+    taskId?: string;
+    idempotencyKey?: string;
+    deadline?: number;
+    meta?: Record<string, any>;
+}
+
+/** Structured context for the current call, available via getRpcCallContext(). */
+export interface QrpcCallContext {
+    requestId: string;
+    service: string;
+    method: string;
+    transport: string;
+    taskId?: string;
+    idempotencyKey?: string;
+    deadline?: number;
+    signal?: QrpcAbortSignalLike;
+    meta?: Record<string, any>;
+    user?: any;
+    startedAt: number;
 }
 
 /**

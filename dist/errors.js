@@ -16,6 +16,10 @@ exports.QrpcErrorCode = {
     SERVICE_NOT_FOUND: 1003,
     DUPLICATE_REQUEST_ID: 1004,
     CANCELLED: 1005,
+    TASK_NOT_FOUND: 1006,
+    TASK_EXPIRED: 1007,
+    TASK_NOT_CANCELLABLE: 1008,
+    TASK_IN_PROGRESS: 1009,
     UNAUTHORIZED: 2000,
     FORBIDDEN: 2001,
     TIMEOUT: 3000,
@@ -55,6 +59,13 @@ const httpStatusForError = (code) => {
         case exports.QrpcErrorCode.UNSUPPORTED_VERSION:
             return 400;
         case exports.QrpcErrorCode.CANCELLED:
+            return 409;
+        case exports.QrpcErrorCode.TASK_NOT_FOUND:
+            return 404;
+        case exports.QrpcErrorCode.TASK_EXPIRED:
+            return 410;
+        case exports.QrpcErrorCode.TASK_NOT_CANCELLABLE:
+        case exports.QrpcErrorCode.TASK_IN_PROGRESS:
             return 409;
         case exports.QrpcErrorCode.METHOD_NOT_FOUND:
         case exports.QrpcErrorCode.SERVICE_NOT_FOUND:

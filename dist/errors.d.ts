@@ -14,6 +14,10 @@ export declare const QrpcErrorCode: {
     readonly SERVICE_NOT_FOUND: 1003;
     readonly DUPLICATE_REQUEST_ID: 1004;
     readonly CANCELLED: 1005;
+    readonly TASK_NOT_FOUND: 1006;
+    readonly TASK_EXPIRED: 1007;
+    readonly TASK_NOT_CANCELLABLE: 1008;
+    readonly TASK_IN_PROGRESS: 1009;
     readonly UNAUTHORIZED: 2000;
     readonly FORBIDDEN: 2001;
     readonly TIMEOUT: 3000;

@@ -2,6 +2,8 @@ export * from './local';
 export * from './remote';
 export * from './interfaces';
 export * from './errors';
+export * from './tasks';
+export * from './metrics';
 export { QrpcServiceRegistry } from './registry';
 export * as ClientChannel from './local-channel';
 export { FetchChannel } from './local-channel/fetch';
@@ -14,7 +16,7 @@ export type { QrpcWsServerOptions, QrpcConnection } from './remote-channel/wsSer
 export { HttpServerTransport } from './remote-channel/httpServer';
 export type { HttpServerTransportOptions } from './remote-channel/httpServer';
 export { QrpcParser } from './remote-channel/qrpcParser';
-export type { QrpcRequestHandler, QrpcBodyParserOptions, QrpcMultipartOptions } from './remote-channel/qrpcParser';
+export type { QrpcRequestHandler, QrpcBodyParserOptions, QrpcMultipartOptions, QrpcParserDispatchOptions, QrpcUploadLimits, QrpcNextFunction } from './remote-channel/qrpcParser';
 export { dispatchRequest, rpcErrorResponse } from './remote-channel/dispatch';
 export * as BinaryCodec from './utils/binaryCodec';
 export * as WsFrame from './utils/wsFrame';

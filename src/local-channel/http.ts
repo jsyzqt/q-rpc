@@ -1,4 +1,4 @@
-import { rpcRequest, rpcResponse, QrpcChannel, QrpcClientTransport } from '../interfaces';
+import { rpcRequest, rpcResponse, QrpcChannel, QrpcClientTransport, QrpcSendOptions } from '../interfaces';
 import { QrpcError, QrpcErrorCode } from '../errors';
 import axios, { AxiosRequestConfig, AxiosResponse } from 'axios';
 
@@ -17,8 +17,9 @@ export class AxoisChannel implements QrpcClientTransport {
 
     constructor(private readonly remotePath: string, private readonly postMode: 'json' | 'multipart' = 'json', private readonly axiosOptions?: AxiosRequestConfig) { }
 
-    public async send(req: rpcRequest): Promise<rpcResponse> {
+    public async send(req: rpcRequest, options?: QrpcSendOptions): Promise<rpcResponse> {
         const { payload, binaries } = extractBinary(req);
+        const callHeaders = this.buildCallHeaders(options);
 
         if (this.postMode == 'multipart') {
             const form = new FormData();
@@ -37,17 +38,42 @@ export class AxoisChannel implements QrpcClientTransport {
             const res = await axios.post(this.remotePath, form, {
                 validateStatus: () => true,
                 ...this.axiosOptions,
+                headers: {
+                    ...(this.axiosOptions?.headers as any),
+                    ...callHeaders,
+                },
             });
             return this.parseResponse(res);
         }
 
         const res = await axios.post(this.remotePath, payload, {
-            headers: { 'mjRPCClient': req.mjRPCClient },
             withCredentials: true,
-            validateStatus: () => true,
             ...this.axiosOptions,
+            validateStatus: () => true,
+            headers: {
+                'mjRPCClient': req.mjRPCClient,
+                ...(this.axiosOptions?.headers as any),
+                ...callHeaders,
+            },
         });
         return this.parseResponse(res);
+    }
+
+    private buildCallHeaders(options?: QrpcSendOptions): Record<string, string> {
+        const headers: Record<string, string> = {};
+        if (options?.idempotencyKey) {
+            headers['x-qrpc-idempotency-key'] = options.idempotencyKey;
+        }
+        if (options?.taskId) {
+            headers['x-qrpc-task-id'] = options.taskId;
+        }
+        if (options?.deadline !== undefined) {
+            headers['x-qrpc-deadline'] = String(options.deadline);
+        }
+        if (options?.meta) {
+            headers['x-qrpc-meta'] = JSON.stringify(options.meta);
+        }
+        return headers;
     }
 
     private parseResponse(res: AxiosResponse): rpcResponse {
@@ -80,7 +106,7 @@ export class AxoisChannel implements QrpcClientTransport {
 export class dummyChannel implements QrpcChannel {
     constructor(private readonly dummyProtocol: DummyProtocol) { }
 
-    public async send(req: rpcRequest): Promise<rpcResponse> {
+    public async send(req: rpcRequest, options?: QrpcSendOptions): Promise<rpcResponse> {
         return this.dummyProtocol.send(req);
     }
 }

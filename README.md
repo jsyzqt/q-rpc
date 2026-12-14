@@ -255,6 +255,68 @@ await connection.call('notify', ['direct']);
 `createContext` returned). Push is not available on the HTTP transport; calling
 `expose` on it throws, and `supportsServerPush` is `false`.
 
+## Tasks and idempotency
+
+`QrpcTaskRegistry` provides at-least-once execution with idempotent replay. The
+built-in task service is exposed under `QRPC_TASK_SERVICE`:
+
+```ts
+import {
+    qRPCServer, QrpcServiceRegistry, QrpcTaskRegistry, QrpcTaskService, QRPC_TASK_SERVICE,
+} from '@jsyzqt/q-rpc/server';
+
+const tasks = new QrpcTaskRegistry(); // or { store, idGenerator } for multi-instance
+const registry = new QrpcServiceRegistry()
+    .register('math', new qRPCServer(new MathService()))
+    .register(QRPC_TASK_SERVICE, new QrpcTaskService(tasks));
+
+const transport = new QrpcWsServer(registry, {
+    server: httpServer,
+    taskRegistry: tasks, // enables idempotency/task semantics
+});
+```
+
+```ts
+const { taskId, data } = await client.callTask('calibrate', [params], {
+    idempotencyKey: 'calibration-42',
+});
+
+const task = await client.tasks().getByIdempotencyKey('calibration-42');
+await client.tasks().cancel(task.taskId);
+```
+
+- `QrpcTaskStore` and `QrpcTaskIdGenerator` are pluggable for multi-instance
+  deployments (for example a Redis-backed store plus a shared id generator).
+  The built-in `InMemoryTaskStore` is single-process only.
+- Cancellation is cooperative: business methods read
+  `getRpcCallContext()?.signal` and abort cleanly.
+- Task records retain their terminal result for `taskTtlMs` so retries can
+  replay without executing the method again.
+
+```ts
+import { getRpcCallContext } from '@jsyzqt/q-rpc/server';
+
+const { requestId, taskId, signal, meta } = getRpcCallContext()!;
+```
+
+## Metrics
+
+`dispatchCall` emits counter/histogram events when a metrics sink is configured:
+
+```ts
+import { QrpcMetricsRegistry } from '@jsyzqt/q-rpc/server';
+
+const metrics = new QrpcMetricsRegistry();
+new QrpcWsServer(registry, { server: httpServer, metrics });
+
+console.log(metrics.snapshot());
+```
+
+Events include `qrpc_call_total`, `qrpc_call_duration_ms`,
+`qrpc_call_errors_total`, `qrpc_connections_total` and `qrpc_connections`.
+Implement `QrpcMetrics` to forward them to Prometheus/OpenTelemetry;
+`QrpcWsServer.getStats()` and `WebSocketChannel.getStats()` expose live gauges.
+
 ## Errors
 
 Remote, transport and protocol failures are surfaced as `QrpcError` with `code`,

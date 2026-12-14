@@ -84,9 +84,33 @@ const respond = async (res, rpcRes) => {
     });
     stream.pipe(res);
 };
-const runMethods = async (qrpcServer, req, res, rpcReq) => {
-    const re = await (0, dispatch_1.dispatchRequest)(qrpcServer, rpcReq, req, res);
-    await respond(res, re);
+const runMethods = async (qrpcServer, req, res, rpcReq, dispatchOptions) => {
+    var _a;
+    const headers = (_a = req.headers) !== null && _a !== void 0 ? _a : {};
+    const idempotencyKey = headers['x-qrpc-idempotency-key'];
+    const taskId = headers['x-qrpc-task-id'];
+    const deadlineHeader = headers['x-qrpc-deadline'];
+    const metaHeader = headers['x-qrpc-meta'];
+    let meta;
+    if (metaHeader) {
+        try {
+            meta = JSON.parse(String(metaHeader));
+        }
+        catch (e) {
+            meta = undefined;
+        }
+    }
+    const response = await (0, dispatch_1.dispatchCall)(qrpcServer, rpcReq, {
+        transport: 'http',
+        extra: [req, res],
+        idempotencyKey: idempotencyKey ? String(idempotencyKey) : undefined,
+        taskId: taskId ? String(taskId) : undefined,
+        deadline: deadlineHeader ? Number(deadlineHeader) : undefined,
+        meta,
+        taskRegistry: dispatchOptions === null || dispatchOptions === void 0 ? void 0 : dispatchOptions.taskRegistry,
+        metrics: dispatchOptions === null || dispatchOptions === void 0 ? void 0 : dispatchOptions.metrics,
+    });
+    await respond(res, response);
 };
 const decodeRequest = (req) => {
     if (isMultipartRequest(req)) {
@@ -114,7 +138,7 @@ class QrpcParser {
      * Content-type aware middleware. Handles both `application/json` and
      * `multipart/form-data` requests, and returns binary responses as multipart.
      */
-    static rpc(qrpcServer, bodyParserOptions, multerOptions) {
+    static rpc(qrpcServer, bodyParserOptions, multerOptions, dispatchOptions) {
         return [
             createMultipartParser(multerOptions).any(),
             body_parser_1.default.json(createBodyParserOptions(bodyParserOptions)),
@@ -132,11 +156,11 @@ class QrpcParser {
                     })));
                     return;
                 }
-                await runMethods(qrpcServer, req, res, rpcReq);
+                await runMethods(qrpcServer, req, res, rpcReq, dispatchOptions);
             }),
         ];
     }
-    static rpcJson(qrpcServer, bodyParserOptions) {
+    static rpcJson(qrpcServer, bodyParserOptions, dispatchOptions) {
         return [
             body_parser_1.default.json(createBodyParserOptions(bodyParserOptions)),
             (0, express_async_handler_1.default)(async (req, res, next) => {
@@ -153,11 +177,11 @@ class QrpcParser {
                     })));
                     return;
                 }
-                await runMethods(qrpcServer, req, res, rpcReq);
+                await runMethods(qrpcServer, req, res, rpcReq, dispatchOptions);
             }),
         ];
     }
-    static rpcMultipart(qrpcServer, multerOptions) {
+    static rpcMultipart(qrpcServer, multerOptions, dispatchOptions) {
         return [
             createMultipartParser(multerOptions).any(),
             (0, express_async_handler_1.default)(async (req, res, next) => {
@@ -174,7 +198,7 @@ class QrpcParser {
                     })));
                     return;
                 }
-                await runMethods(qrpcServer, req, res, rpcReq);
+                await runMethods(qrpcServer, req, res, rpcReq, dispatchOptions);
             }),
         ];
     }

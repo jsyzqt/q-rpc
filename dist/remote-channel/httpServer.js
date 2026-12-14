@@ -11,7 +11,7 @@ class HttpServerTransport {
     constructor(qrpcServer, options = {}) {
         this.type = 'http';
         this.supportsServerPush = false;
-        this.middleware = qrpcParser_1.QrpcParser.rpc(qrpcServer, options.bodyParserOptions, options.multerOptions);
+        this.middleware = qrpcParser_1.QrpcParser.rpc(qrpcServer, options.bodyParserOptions, options.multerOptions, options.dispatchOptions);
     }
     close(callback) {
         callback === null || callback === void 0 ? void 0 : callback();

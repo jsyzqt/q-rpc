@@ -1,4 +1,6 @@
 import { QrpcDispatcher } from '../interfaces';
+import type { QrpcTaskRegistry } from '../tasks';
+import type { QrpcMetrics } from '../metrics';
 export type QrpcNextFunction = (err?: any) => void;
 export type QrpcRequestHandler = (req: any, res: any, next: QrpcNextFunction) => any;
 export interface QrpcBodyParserOptions {
@@ -27,13 +29,17 @@ export interface QrpcMultipartOptions {
     preservePath?: boolean;
     [key: string]: any;
 }
+export interface QrpcParserDispatchOptions {
+    taskRegistry?: QrpcTaskRegistry;
+    metrics?: QrpcMetrics;
+}
 export declare class QrpcParser {
     /**
      * Content-type aware middleware. Handles both `application/json` and
      * `multipart/form-data` requests, and returns binary responses as multipart.
      */
-    static rpc<T = any>(qrpcServer: QrpcDispatcher, bodyParserOptions?: QrpcBodyParserOptions, multerOptions?: QrpcMultipartOptions): QrpcRequestHandler[];
-    static rpcJson<T = any>(qrpcServer: QrpcDispatcher, bodyParserOptions?: QrpcBodyParserOptions): QrpcRequestHandler[];
-    static rpcMultipart<T = any>(qrpcServer: QrpcDispatcher, multerOptions?: QrpcMultipartOptions): QrpcRequestHandler[];
+    static rpc<T = any>(qrpcServer: QrpcDispatcher, bodyParserOptions?: QrpcBodyParserOptions, multerOptions?: QrpcMultipartOptions, dispatchOptions?: QrpcParserDispatchOptions): QrpcRequestHandler[];
+    static rpcJson<T = any>(qrpcServer: QrpcDispatcher, bodyParserOptions?: QrpcBodyParserOptions, dispatchOptions?: QrpcParserDispatchOptions): QrpcRequestHandler[];
+    static rpcMultipart<T = any>(qrpcServer: QrpcDispatcher, multerOptions?: QrpcMultipartOptions, dispatchOptions?: QrpcParserDispatchOptions): QrpcRequestHandler[];
 }
 //# sourceMappingURL=qrpcParser.d.ts.map

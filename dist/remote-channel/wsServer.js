@@ -6,6 +6,7 @@ const errors_1 = require("../errors");
 const wsFrame_1 = require("../utils/wsFrame");
 const random_id_1 = require("../utils/random-id");
 const dispatch_1 = require("./dispatch");
+const metrics_1 = require("../metrics");
 const wsProtocol_1 = require("../wsProtocol");
 class WsConnection {
     constructor(socket, pushTimeout, maxPendingPushes) {
@@ -115,6 +116,12 @@ class WsConnection {
             this.streams.delete(id);
         }
     }
+    get pendingCount() {
+        return this.pending.size;
+    }
+    get streamCount() {
+        return this.streams.size;
+    }
     sendRaw(message) {
         return this.send(message);
     }
@@ -202,6 +209,8 @@ class QrpcWsServer {
         this.maxPendingPushes = (_b = options.maxPendingPushes) !== null && _b !== void 0 ? _b : 1024;
         this.maxConcurrentCalls = (_c = options.maxConcurrentCalls) !== null && _c !== void 0 ? _c : 32;
         this.heartbeatInterval = (_d = options.heartbeatInterval) !== null && _d !== void 0 ? _d : 0;
+        this.taskRegistry = options.taskRegistry;
+        this.metrics = options.metrics;
         if (options.wss) {
             this.wss = options.wss;
             this.ownsWss = false;
@@ -277,8 +286,34 @@ class QrpcWsServer {
             callback === null || callback === void 0 ? void 0 : callback();
         }
     }
+    getStats() {
+        let inflight = 0;
+        let pendingPushes = 0;
+        let streams = 0;
+        for (const connection of this.connections.values()) {
+            inflight += connection.inflight.size;
+            pendingPushes += connection.pendingCount;
+            streams += connection.streamCount;
+        }
+        return {
+            connections: this.connections.size,
+            inflight,
+            pendingPushes,
+            streams,
+        };
+    }
+    emitConnectionGauge() {
+        var _a, _b;
+        (_b = (_a = this.metrics) === null || _a === void 0 ? void 0 : _a.onMetric) === null || _b === void 0 ? void 0 : _b.call(_a, {
+            name: metrics_1.QrpcMetricName.CONNECTIONS,
+            type: 'gauge',
+            value: this.connections.size,
+            labels: { transport: 'websocket' },
+            timestamp: Date.now(),
+        });
+    }
     onConnection(socket, req) {
-        var _a;
+        var _a, _b, _c;
         if (!this.verifyHandshake({
             origin: req.headers.origin,
             secure: !!req.socket.encrypted,
@@ -306,6 +341,14 @@ class QrpcWsServer {
             return;
         }
         this.connections.set(connection.id, connection);
+        (_c = (_b = this.metrics) === null || _b === void 0 ? void 0 : _b.onMetric) === null || _c === void 0 ? void 0 : _c.call(_b, {
+            name: metrics_1.QrpcMetricName.CONNECTIONS_TOTAL,
+            type: 'counter',
+            value: 1,
+            labels: { transport: 'websocket' },
+            timestamp: Date.now(),
+        });
+        this.emitConnectionGauge();
         socket.on('message', (data) => {
             void this.handleMessage(connection, data).catch(() => {
                 // handleMessage already turns failures into responses; nothing to do.
@@ -313,6 +356,7 @@ class QrpcWsServer {
         });
         socket.on('error', () => {
             this.connections.delete(connection.id);
+            this.emitConnectionGauge();
             connection.rejectAll(new errors_1.QrpcError({
                 code: errors_1.QrpcErrorCode.CONNECTION_CLOSED,
                 message: 'Connection error.',
@@ -321,6 +365,7 @@ class QrpcWsServer {
         });
         socket.on('close', () => {
             this.connections.delete(connection.id);
+            this.emitConnectionGauge();
             connection.rejectAll(new errors_1.QrpcError({
                 code: errors_1.QrpcErrorCode.CONNECTION_CLOSED,
                 message: 'Connection closed.',
@@ -410,7 +455,8 @@ class QrpcWsServer {
         }
     }
     async handleCall(connection, message) {
-        var _a, _b;
+        var _a, _b, _c;
+        var _d, _e;
         if (connection.inflight.size >= this.maxConcurrentCalls) {
             await connection.sendResult(message.id, {
                 isErr: true,
@@ -427,12 +473,22 @@ class QrpcWsServer {
         const request = {
             mjRPCClient: '2.0',
             method: message.method,
-            args: (_a = message.args) !== null && _a !== void 0 ? _a : [],
-            additionID: (_b = message.service) !== null && _b !== void 0 ? _b : 'default',
+            args: (_d = message.args) !== null && _d !== void 0 ? _d : [],
+            additionID: (_e = message.service) !== null && _e !== void 0 ? _e : 'default',
             id: message.id,
         };
         try {
-            const response = await (0, dispatch_1.dispatchRequest)(this.qrpcServer, request, connection.context, connection, { signal: controller.signal, meta: message.meta });
+            const response = await (0, dispatch_1.dispatchCall)(this.qrpcServer, request, {
+                transport: 'websocket',
+                extra: [connection.context, connection, { signal: controller.signal, meta: message.meta }],
+                signal: controller.signal,
+                taskId: (_a = message.meta) === null || _a === void 0 ? void 0 : _a.taskId,
+                idempotencyKey: (_b = message.meta) === null || _b === void 0 ? void 0 : _b.idempotencyKey,
+                deadline: (_c = message.meta) === null || _c === void 0 ? void 0 : _c.deadline,
+                meta: message.meta,
+                taskRegistry: this.taskRegistry,
+                metrics: this.metrics,
+            });
             if (!controller.signal.aborted) {
                 await connection.sendResult(message.id, response);
             }
@@ -450,7 +506,12 @@ class QrpcWsServer {
             additionID: (_b = message.service) !== null && _b !== void 0 ? _b : 'default',
             id: `notify_${(0, random_id_1.getUniqueID)()}`,
         };
-        void (0, dispatch_1.dispatchRequest)(this.qrpcServer, request, connection.context, connection, { meta: message.meta, notify: true }).catch(() => undefined);
+        void (0, dispatch_1.dispatchCall)(this.qrpcServer, request, {
+            transport: 'websocket',
+            extra: [connection.context, connection, { meta: message.meta, notify: true }],
+            meta: message.meta,
+            metrics: this.metrics,
+        }).catch(() => undefined);
     }
     async handleCancel(connection, message) {
         const record = connection.inflight.get(message.id);

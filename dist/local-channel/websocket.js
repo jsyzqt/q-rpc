@@ -73,7 +73,21 @@ class WebSocketChannel {
         this.closedByUser = false;
         return this.ensureOpen();
     }
-    async send(req) {
+    async send(req, options) {
+        var _a;
+        const meta = { ...((_a = options === null || options === void 0 ? void 0 : options.meta) !== null && _a !== void 0 ? _a : {}) };
+        if (this.requestTimeout > 0) {
+            meta.timeout = this.requestTimeout;
+        }
+        if ((options === null || options === void 0 ? void 0 : options.taskId) !== undefined) {
+            meta.taskId = options.taskId;
+        }
+        if ((options === null || options === void 0 ? void 0 : options.idempotencyKey) !== undefined) {
+            meta.idempotencyKey = options.idempotencyKey;
+        }
+        if ((options === null || options === void 0 ? void 0 : options.deadline) !== undefined) {
+            meta.deadline = options.deadline;
+        }
         const message = {
             v: wsProtocol_1.QRPC_PROTOCOL_VERSION,
             type: 'call',
@@ -81,7 +95,7 @@ class WebSocketChannel {
             service: req.additionID,
             method: req.method,
             args: req.args,
-            meta: this.requestTimeout > 0 ? { timeout: this.requestTimeout } : undefined,
+            meta: Object.keys(meta).length > 0 ? meta : undefined,
         };
         const frame = await (0, wsFrame_1.encodeFrame)(message);
         return new Promise((resolve, reject) => {
@@ -210,6 +224,16 @@ class WebSocketChannel {
             }));
         }
         return ack;
+    }
+    getStats() {
+        var _a;
+        var _b;
+        return {
+            connected: !!this.socket && this.socket.readyState === WS_OPEN,
+            pending: this.pending.size,
+            bufferedAmount: (_b = (_a = this.socket) === null || _a === void 0 ? void 0 : _a.bufferedAmount) !== null && _b !== void 0 ? _b : 0,
+            reconnectAttempts: this.reconnectAttempts,
+        };
     }
     close(code, reason) {
         this.closedByUser = true;

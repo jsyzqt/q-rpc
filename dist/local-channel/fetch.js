@@ -24,13 +24,14 @@ class FetchChannel {
         this.signal = options.signal;
         this.fetchImpl = options.fetch;
     }
-    async send(req) {
+    async send(req, options) {
         var _a;
         var _b, _c;
         const fetchImpl = (_b = this.fetchImpl) !== null && _b !== void 0 ? _b : (typeof fetch !== 'undefined' ? fetch : undefined);
         if (!fetchImpl) {
             throw new Error('FetchChannel requires a global fetch implementation (Node 18+ or a modern browser), or one passed via options.fetch.');
         }
+        const callHeaders = this.buildCallHeaders(options);
         const { payload, binaries } = (0, binaryCodec_1.extractBinary)(req);
         if (this.mode === 'json' && binaries.length > 0) {
             throw new Error('FetchChannel mode "json" cannot send binary payloads. Use mode "auto" or "multipart".');
@@ -72,7 +73,7 @@ class FetchChannel {
                     method: 'POST',
                     body: form,
                     credentials: this.credentials,
-                    headers: this.headers,
+                    headers: { ...this.headers, ...callHeaders },
                     signal: controller.signal,
                 });
             }
@@ -81,7 +82,7 @@ class FetchChannel {
                     method: 'POST',
                     body: JSON.stringify(payload),
                     credentials: this.credentials,
-                    headers: { 'Content-Type': 'application/json', ...this.headers },
+                    headers: { 'Content-Type': 'application/json', ...this.headers, ...callHeaders },
                     signal: controller.signal,
                 });
             }
@@ -119,6 +120,22 @@ class FetchChannel {
                 this.signal.removeEventListener('abort', onExternalAbort);
             }
         }
+    }
+    buildCallHeaders(options) {
+        const headers = {};
+        if (options === null || options === void 0 ? void 0 : options.idempotencyKey) {
+            headers['x-qrpc-idempotency-key'] = options.idempotencyKey;
+        }
+        if (options === null || options === void 0 ? void 0 : options.taskId) {
+            headers['x-qrpc-task-id'] = options.taskId;
+        }
+        if ((options === null || options === void 0 ? void 0 : options.deadline) !== undefined) {
+            headers['x-qrpc-deadline'] = String(options.deadline);
+        }
+        if (options === null || options === void 0 ? void 0 : options.meta) {
+            headers['x-qrpc-meta'] = JSON.stringify(options.meta);
+        }
+        return headers;
     }
     async parseResponse(res) {
         var _a, _b;

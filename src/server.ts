@@ -1,9 +1,12 @@
 // Node.js server entry point.
-export { qRPCServer, qRPCServer as Server, getRpcContext } from './remote';
+export { qRPCServer, qRPCServer as Server, getRpcContext, getRpcCallContext } from './remote';
 export type { QRPCServerOptions } from './remote';
 
 export { QrpcError, QrpcErrorCode, httpStatusForError } from './errors';
 export type { QrpcErrorInfo, QrpcErrorOptions, QrpcErrorOrigin } from './errors';
+
+export * from './tasks';
+export * from './metrics';
 
 export { QrpcServiceRegistry } from './registry';
 
@@ -14,6 +17,7 @@ export type {
     QrpcBodyParserOptions,
     QrpcMultipartOptions,
     QrpcNextFunction,
+    QrpcParserDispatchOptions,
     QrpcRequestHandler,
     QrpcUploadLimits,
 } from './remote-channel/qrpcParser';

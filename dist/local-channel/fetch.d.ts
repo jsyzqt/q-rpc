@@ -1,4 +1,4 @@
-import { QrpcClientTransport, rpcRequest, rpcResponse } from '../interfaces';
+import { QrpcClientTransport, QrpcSendOptions, rpcRequest, rpcResponse } from '../interfaces';
 export interface QrpcAbortSignal {
     readonly aborted: boolean;
     addEventListener(type: 'abort', listener: () => void): void;
@@ -65,7 +65,8 @@ export declare class FetchChannel implements QrpcClientTransport {
     private readonly signal?;
     private readonly fetchImpl?;
     constructor(url: string, options?: FetchChannelOptions);
-    send(req: rpcRequest): Promise<rpcResponse>;
+    send(req: rpcRequest, options?: QrpcSendOptions): Promise<rpcResponse>;
+    private buildCallHeaders;
     private parseResponse;
 }
 //# sourceMappingURL=fetch.d.ts.map

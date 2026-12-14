@@ -1,4 +1,4 @@
-import { QrpcClientTransport, rpcRequest, rpcResponse } from '../interfaces';
+import { QrpcClientTransport, QrpcSendOptions, rpcRequest, rpcResponse } from '../interfaces';
 import { QrpcError, QrpcErrorCode } from '../errors';
 import { extractBinary, restoreBinary, toBlob, QrpcBinaryItem, QrpcBinaryMeta } from '../utils/binaryCodec';
 
@@ -85,13 +85,14 @@ export class FetchChannel implements QrpcClientTransport {
         this.fetchImpl = options.fetch;
     }
 
-    public async send(req: rpcRequest): Promise<rpcResponse> {
+    public async send(req: rpcRequest, options?: QrpcSendOptions): Promise<rpcResponse> {
         const fetchImpl = this.fetchImpl
             ?? (typeof fetch !== 'undefined' ? (fetch as unknown as QrpcFetch) : undefined);
         if (!fetchImpl) {
             throw new Error('FetchChannel requires a global fetch implementation (Node 18+ or a modern browser), or one passed via options.fetch.');
         }
 
+        const callHeaders = this.buildCallHeaders(options);
         const { payload, binaries } = extractBinary(req);
 
         if (this.mode === 'json' && binaries.length > 0) {
@@ -137,7 +138,7 @@ export class FetchChannel implements QrpcClientTransport {
                     method: 'POST',
                     body: form,
                     credentials: this.credentials,
-                    headers: this.headers,
+                    headers: { ...this.headers, ...callHeaders },
                     signal: controller.signal as unknown as QrpcAbortSignal,
                 });
             } else {
@@ -145,7 +146,7 @@ export class FetchChannel implements QrpcClientTransport {
                     method: 'POST',
                     body: JSON.stringify(payload),
                     credentials: this.credentials,
-                    headers: { 'Content-Type': 'application/json', ...this.headers },
+                    headers: { 'Content-Type': 'application/json', ...this.headers, ...callHeaders },
                     signal: controller.signal as unknown as QrpcAbortSignal,
                 });
             }
@@ -182,6 +183,23 @@ export class FetchChannel implements QrpcClientTransport {
                 this.signal.removeEventListener('abort', onExternalAbort);
             }
         }
+    }
+
+    private buildCallHeaders(options?: QrpcSendOptions): Record<string, string> {
+        const headers: Record<string, string> = {};
+        if (options?.idempotencyKey) {
+            headers['x-qrpc-idempotency-key'] = options.idempotencyKey;
+        }
+        if (options?.taskId) {
+            headers['x-qrpc-task-id'] = options.taskId;
+        }
+        if (options?.deadline !== undefined) {
+            headers['x-qrpc-deadline'] = String(options.deadline);
+        }
+        if (options?.meta) {
+            headers['x-qrpc-meta'] = JSON.stringify(options.meta);
+        }
+        return headers;
     }
 
     private async parseResponse(res: QrpcResponse): Promise<rpcResponse> {

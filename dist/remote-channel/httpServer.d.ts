@@ -1,8 +1,9 @@
 import { QrpcDispatcher, QrpcServerTransport } from '../interfaces';
-import { QrpcBodyParserOptions, QrpcMultipartOptions, QrpcRequestHandler } from './qrpcParser';
+import { QrpcBodyParserOptions, QrpcMultipartOptions, QrpcParserDispatchOptions, QrpcRequestHandler } from './qrpcParser';
 export interface HttpServerTransportOptions {
     bodyParserOptions?: QrpcBodyParserOptions;
     multerOptions?: QrpcMultipartOptions;
+    dispatchOptions?: QrpcParserDispatchOptions;
 }
 /**
  * Server transport backed by HTTP. Exposes Express middleware that must be
