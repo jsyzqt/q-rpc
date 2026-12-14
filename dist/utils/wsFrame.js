@@ -21,12 +21,17 @@ const toUint8Array = async (data) => {
 };
 exports.toUint8Array = toUint8Array;
 const encodeFrame = async (payload) => {
+    var _a;
     const { payload: cleanPayload, binaries } = (0, binaryCodec_1.extractBinary)(payload);
     const metas = [];
     const parts = [];
     for (const item of binaries) {
         const bytes = await (0, exports.toUint8Array)(item.data);
-        metas.push({ id: item.id, length: bytes.byteLength });
+        metas.push({
+            ...((_a = item.meta) !== null && _a !== void 0 ? _a : { type: 'Uint8Array', length: bytes.byteLength }),
+            id: item.id,
+            length: bytes.byteLength,
+        });
         parts.push(bytes);
     }
     const header = { v: FRAME_VERSION, payload: cleanPayload, binaries: metas };
@@ -73,14 +78,31 @@ const decodeFrame = (data, binaryType = 'uint8array') => {
         }
         const slice = bytes.slice(offset, offset + meta.length);
         offset += meta.length;
-        let value = slice;
-        if (binaryType === 'arraybuffer') {
-            value = slice.buffer;
+        const binaryMeta = meta.type
+            ? {
+                type: meta.type,
+                length: meta.length,
+                elementCount: meta.elementCount,
+                littleEndian: meta.littleEndian,
+                name: meta.name,
+                mime: meta.mime,
+            }
+            : undefined;
+        if (binaryMeta) {
+            // Metadata-driven restoration ignores `binaryType` so typed arrays
+            // (Float32Array, Uint16Array, ...) round-trip correctly.
+            binaries.push({ id: meta.id, data: slice, meta: binaryMeta });
         }
-        else if (binaryType === 'blob' && typeof Blob !== 'undefined') {
-            value = new Blob([slice]);
+        else {
+            let value = slice;
+            if (binaryType === 'arraybuffer') {
+                value = slice.buffer;
+            }
+            else if (binaryType === 'blob' && typeof Blob !== 'undefined') {
+                value = new Blob([slice]);
+            }
+            binaries.push({ id: meta.id, data: value });
         }
-        binaries.push({ id: meta.id, data: value });
     }
     if (offset !== bytes.byteLength) {
         throw new Error('Invalid frame: unexpected trailing bytes.');

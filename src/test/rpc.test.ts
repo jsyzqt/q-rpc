@@ -24,6 +24,10 @@ class TestService {
         return buf;
     }
 
+    async echoFloat32(view: Float32Array) {
+        return view;
+    }
+
     async makeBinary() {
         return Buffer.from([1, 2, 3, 4]);
     }
@@ -82,6 +86,25 @@ const main = async () => {
 
         const echoed = await rpc.echoBinary(Buffer.from([1, 2, 3]));
         assert.deepStrictEqual(await toBytes(echoed), [1, 2, 3], 'binary in -> binary out');
+        assert.ok(Buffer.isBuffer(echoed), 'Buffer type restored');
+
+        const f32 = new Float32Array([1.5, 2.5, -3.25]);
+        const echoedF32 = await rpc.echoFloat32(f32);
+        assert.ok(echoedF32 instanceof Float32Array, 'Float32Array type restored');
+        assert.deepStrictEqual([...echoedF32], [1.5, 2.5, -3.25], 'Float32Array values preserved');
+
+        const subBytes = new Uint8Array([
+            0, 0, 0, 0,
+            0, 0, 128, 63,
+            0, 0, 0, 64,
+        ]);
+        const subView = new Float32Array(subBytes.buffer, 4, 2);
+        const echoedSub = await rpc.echoFloat32(subView);
+        assert.deepStrictEqual([...echoedSub], [1, 2], 'sub-view values preserved');
+
+        const emptyF32 = await rpc.echoFloat32(new Float32Array(0));
+        assert.ok(emptyF32 instanceof Float32Array, 'empty typed array type restored');
+        assert.strictEqual(emptyF32.length, 0, 'empty typed array length');
 
         const made = await rpc.makeBinary();
         assert.deepStrictEqual(await toBytes(made), [1, 2, 3, 4], 'binary out only');

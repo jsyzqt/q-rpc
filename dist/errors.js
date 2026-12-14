@@ -15,6 +15,7 @@ exports.QrpcErrorCode = {
     METHOD_NOT_FOUND: 1002,
     SERVICE_NOT_FOUND: 1003,
     DUPLICATE_REQUEST_ID: 1004,
+    CANCELLED: 1005,
     UNAUTHORIZED: 2000,
     FORBIDDEN: 2001,
     TIMEOUT: 3000,
@@ -53,6 +54,8 @@ const httpStatusForError = (code) => {
         case exports.QrpcErrorCode.INVALID_REQUEST:
         case exports.QrpcErrorCode.UNSUPPORTED_VERSION:
             return 400;
+        case exports.QrpcErrorCode.CANCELLED:
+            return 409;
         case exports.QrpcErrorCode.METHOD_NOT_FOUND:
         case exports.QrpcErrorCode.SERVICE_NOT_FOUND:
             return 404;

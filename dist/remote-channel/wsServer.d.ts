@@ -1,6 +1,8 @@
 import type { Server as HttpServer, IncomingMessage } from 'http';
 import { WebSocketServer, WebSocket } from 'ws';
-import { QrpcDispatcher, QrpcServerTransport, rpcResponse } from '../interfaces';
+import { QrpcDispatcher, rpcResponse } from '../interfaces';
+import { QrpcErrorInfo } from '../errors';
+import { QrpcCallMeta } from '../wsProtocol';
 export interface QrpcWsVerifyInfo {
     origin: string | undefined;
     secure: boolean;
@@ -21,26 +23,40 @@ export interface QrpcWsServerOptions {
     verifyClient?: (info: QrpcWsVerifyInfo) => boolean;
     /** Runs connection context creation, e.g. for auth. */
     createContext?: (socket: WebSocket, req: IncomingMessage, connection: QrpcConnection) => any;
-    /** Timeout for server-initiated push calls, in ms (0 = disabled). Default 0. */
+    /** Timeout for server-initiated push calls, in ms (0 = disabled). Default 30000. */
     pushTimeout?: number;
+    /** Maximum pending server push calls per connection. Default 1024. */
+    maxPendingPushes?: number;
+    /** Maximum concurrent client calls per connection. Default 32. */
+    maxConcurrentCalls?: number;
+    /** Server-initiated heartbeat interval in ms (0 = disabled). Default 0. */
+    heartbeatInterval?: number;
+}
+export interface QrpcStreamWriter {
+    readonly id: string;
+    write(data: any): Promise<void>;
+    end(error?: QrpcErrorInfo): Promise<void>;
 }
 /**
- * Handle to a connected client. Lets the server push method calls to that client
- * (and await their result).
+ * Handle to a connected client. Lets the server push calls, open streams and
+ * track in-flight cancellable calls.
  */
 export interface QrpcConnection {
     readonly id: string;
     readonly socket: WebSocket;
     readonly context: any;
+    readonly inflight: Map<string, {
+        controller: AbortController;
+    }>;
+    readonly alive: boolean;
     call(method: string, args?: any[], additionID?: string): Promise<rpcResponse>;
+    openStream(meta?: QrpcCallMeta): QrpcStreamWriter;
     close(code?: number, reason?: string): void;
 }
 /**
- * WebSocket endpoint for a {@link qRPCServer}. Reuses method dispatch and the
- * scheme B frame codec, so JSON and binary payloads work in both directions, and
- * the server can push calls to connected clients.
+ * WebSocket endpoint for a {@link qRPCServer}, protocol v2.
  */
-export declare class QrpcWsServer<T> implements QrpcServerTransport<T> {
+export declare class QrpcWsServer<T> {
     private readonly qrpcServer;
     readonly type: 'websocket';
     readonly supportsServerPush = true;
@@ -51,6 +67,9 @@ export declare class QrpcWsServer<T> implements QrpcServerTransport<T> {
     private readonly verifyClient?;
     private readonly allowedOrigins?;
     private readonly pushTimeout;
+    private readonly maxPendingPushes;
+    private readonly maxConcurrentCalls;
+    private readonly heartbeatInterval;
     constructor(qrpcServer: QrpcDispatcher, options?: QrpcWsServerOptions);
     private verifyHandshake;
     private isOriginAllowed;
@@ -62,6 +81,10 @@ export declare class QrpcWsServer<T> implements QrpcServerTransport<T> {
     broadcast(method: string, args?: any[], additionID?: string): Promise<rpcResponse[]>;
     close(callback?: (err?: Error) => void): void;
     private onConnection;
+    private startServerHeartbeat;
     private handleMessage;
+    private handleCall;
+    private handleNotify;
+    private handleCancel;
 }
 //# sourceMappingURL=wsServer.d.ts.map

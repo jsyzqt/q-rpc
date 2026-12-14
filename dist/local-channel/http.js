@@ -27,6 +27,12 @@ class AxoisChannel {
             for (const item of binaries) {
                 form.append(item.id, (0, binaryCodec_1.toBlob)(item.data), item.id);
             }
+            if (binaries.length > 0) {
+                form.append('rpc-meta', JSON.stringify(binaries.map(item => { var _a; return ({
+                    id: item.id,
+                    ...((_a = item.meta) !== null && _a !== void 0 ? _a : {}),
+                }); })));
+            }
             form.append('rpc-json', JSON.stringify(payload));
             const res = await axios_1.default.post(this.remotePath, form, {
                 validateStatus: () => true,

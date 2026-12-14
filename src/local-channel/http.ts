@@ -26,6 +26,12 @@ export class AxoisChannel implements QrpcClientTransport {
             for (const item of binaries) {
                 form.append(item.id, toBlob(item.data), item.id);
             }
+            if (binaries.length > 0) {
+                form.append('rpc-meta', JSON.stringify(binaries.map(item => ({
+                    id: item.id,
+                    ...(item.meta ?? {}),
+                }))));
+            }
             form.append('rpc-json', JSON.stringify(payload));
 
             const res = await axios.post(this.remotePath, form, {

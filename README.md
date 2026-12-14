@@ -14,6 +14,8 @@ Works in modern browsers and Node 18+ (relies on the global Fetch API,
 npm install @jsyzqt/q-rpc
 ```
 
+Both CommonJS (`require`) and ESM (`import`) builds are provided.
+
 ## Entry points
 
 Use subpath imports so a browser bundle never pulls in server-only dependencies:
@@ -115,6 +117,19 @@ new Uint8Array(await echoed.arrayBuffer()); // -> [1, 2, 3]
 const made = await rpc.makeBytes();         // binary returned by the server
 ```
 
+For stronger typing use `loadRemote<T>()`: methods are mapped to `Promise`-returning
+functions and non-function properties are excluded.
+
+```ts
+import { Remote } from '@jsyzqt/q-rpc/client';
+
+const typed: Remote<MathService> = client.loadRemote<MathService>();
+const n: number = await typed.add(1, 2);
+```
+
+Binary values are restored to their original JS type (`Float32Array`, `Uint16Array`,
+`ArrayBuffer`, `Buffer`, `Blob` / `File`, ...) when metadata is present.
+
 `FetchChannel` options:
 
 | option        | default          | description                                            |
@@ -175,6 +190,35 @@ channel.close();                  // intentional disconnect
 Semantics: all in-flight calls are rejected when the socket drops; auto-reconnect
 only keeps the connection ready for subsequent calls (calls are not replayed, so
 non-idempotent methods are never executed twice).
+
+### Protocol v2 features
+
+The WebSocket transport uses protocol v2 and additionally supports:
+
+- `channel.notify(method, args?, additionID?)` — fire-and-forget notification.
+- `channel.cancel(id, reason?)` — cooperative cancellation; resolves with the
+  server's `cancel-ack` and rejects the local pending call.
+- Server-to-client streams: `connection.openStream(meta?)` returns a writer, and
+  the client consumes it with `channel.onStream(...)`.
+- Heartbeats: `ping`/`pong` (configure with `heartbeatInterval` /
+  `heartbeatTimeout`).
+- Exponential reconnect backoff with jitter (`reconnectInterval` /
+  `maxReconnectInterval`).
+- `maxPending` and `maxBufferedBytes` bound in-flight calls and socket buffering.
+
+```ts
+// server
+const [connection] = wsTransport.getConnections();
+const stream = connection.openStream({ label: 'adc' });
+await stream.write(new Float32Array([1, 2, 3]));
+await stream.end();
+
+// client
+channel.onStream(stream => {
+    stream.onData(chunk => console.log(chunk)); // Float32Array restored
+    stream.onEnd(() => console.log('stream done'));
+});
+```
 
 ## Server push
 

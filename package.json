@@ -7,18 +7,26 @@
     "exports": {
         ".": {
             "types": "./dist/core.d.ts",
+            "import": "./dist/esm/core.mjs",
+            "require": "./dist/core.js",
             "default": "./dist/core.js"
         },
         "./client": {
             "types": "./dist/client.d.ts",
+            "import": "./dist/esm/client.mjs",
+            "require": "./dist/client.js",
             "default": "./dist/client.js"
         },
         "./server": {
             "types": "./dist/server.d.ts",
+            "import": "./dist/esm/server.mjs",
+            "require": "./dist/server.js",
             "default": "./dist/server.js"
         },
         "./protocol": {
             "types": "./dist/protocol.d.ts",
+            "import": "./dist/esm/protocol.mjs",
+            "require": "./dist/protocol.js",
             "default": "./dist/protocol.js"
         },
         "./package.json": "./package.json"
@@ -41,8 +49,8 @@
     "scripts": {
         "typecheck": "node scripts/tsc.mjs -p tsconfig.test.json --noEmit",
         "pretest": "npm run build",
-        "test": "npm run typecheck && tsx src/test/rpc.test.ts && tsx src/test/ws.test.ts && tsx src/test/transport.test.ts && tsx src/test/p0.test.ts && tsx src/test/p1.test.ts && tsx src/test/p2.test.ts && tsx src/test/p3.test.ts && tsx src/test/p4.test.ts && tsx src/test/channels.test.ts && tsx src/test/entries.test.ts && tsx src/test/browser-entry.test.ts",
-        "build": "node scripts/tsc.mjs",
+        "test": "npm run typecheck && tsx src/test/rpc.test.ts && tsx src/test/ws.test.ts && tsx src/test/ws-v2.test.ts && tsx src/test/transport.test.ts && tsx src/test/p0.test.ts && tsx src/test/p1.test.ts && tsx src/test/p2.test.ts && tsx src/test/p3.test.ts && tsx src/test/p4.test.ts && tsx src/test/channels.test.ts && tsx src/test/entries.test.ts && tsx src/test/browser-entry.test.ts && tsx src/test/types.test.ts",
+        "build": "node scripts/tsc.mjs && node scripts/build-esm.mjs",
         "prepack": "npm run build"
     },
     "repository": {

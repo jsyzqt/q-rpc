@@ -1,10 +1,27 @@
-import { QrpcClientTransport, QrpcMessage, QrpcPushHandler, rpcRequest, rpcResponse } from '../interfaces';
-import { QrpcError, QrpcErrorCode } from '../errors';
+import { QrpcClientTransport, QrpcPushHandler, rpcRequest, rpcResponse } from '../interfaces';
+import { QrpcError, QrpcErrorCode, QrpcErrorInfo } from '../errors';
 import { encodeFrame, decodeFrame, WsBinaryType } from '../utils/wsFrame';
 import { serializationError } from '../utils/serializationError';
+import { getUniqueID } from '../utils/random-id';
+import {
+    QRPC_PROTOCOL_VERSION,
+    isQrpcMessageV2,
+    QrpcMessageV2,
+    QrpcCallMessageV2,
+    QrpcResultMessageV2,
+    QrpcNotifyMessageV2,
+    QrpcCancelMessageV2,
+    QrpcCancelAckMessageV2,
+    QrpcPingMessageV2,
+    QrpcPongMessageV2,
+    QrpcStreamDataMessageV2,
+    QrpcStreamEndMessageV2,
+    QrpcStreamOpenMessageV2,
+    QrpcCallMeta,
+} from '../wsProtocol';
 
 const WS_OPEN = 1;
-const WS_HIGH_WATER_MARK = 1024 * 1024; // 1 MiB
+const WS_HIGH_WATER_MARK = 1024 * 1024; // 1 MiB soft limit
 
 /**
  * Minimal structural type satisfied by both the browser `WebSocket` and the
@@ -28,28 +45,61 @@ export type WebSocketConstructor = new (url: string, protocols?: string | string
 export interface WebSocketChannelOptions {
     /** Automatically reconnect after an unexpected close. Default: false. */
     autoReconnect?: boolean;
-    /** Delay between reconnect attempts, in ms. Default: 1000. */
+    /** Initial delay between reconnect attempts, in ms. Default: 1000. */
     reconnectInterval?: number;
+    /** Maximum backoff delay, in ms. Default: 30000. */
+    maxReconnectInterval?: number;
     /** Max reconnect attempts before giving up. Default: Infinity. */
     maxReconnectAttempts?: number;
     /** Per-call timeout in ms (covers connect + send + response). Default: 30000; 0 disables it. */
     requestTimeout?: number;
-    /** Type used to materialize incoming binary values. Default: 'blob'. */
+    /** Type used to materialize incoming binary values without metadata. Default: 'blob'. */
     binaryType?: WsBinaryType;
     protocols?: string | string[];
     /** WebSocket implementation, required in Node (e.g. the "ws" package). */
     WebSocket?: WebSocketConstructor;
     /** Full control over socket creation (e.g. to pass Node-only options). */
     createSocket?: (url: string, protocols?: string | string[]) => WebSocketLike;
+    /** Maximum number of in-flight calls. Default: 1024. */
+    maxPending?: number;
+    /** Maximum bytes queued on the socket before rejecting new calls. Default: 32 MiB. */
+    maxBufferedBytes?: number;
+    /** Heartbeat interval in ms. Default: 15000; 0 disables heartbeats. */
+    heartbeatInterval?: number;
+    /** Time to wait for a pong before treating the connection as dead, in ms. Default: 5000. */
+    heartbeatTimeout?: number;
     onOpen?: () => void;
     onClose?: (event: any) => void;
     onError?: (event: any) => void;
+}
+
+export interface QrpcClientStream {
+    readonly id: string;
+    readonly meta?: QrpcCallMeta;
+    onData(handler: (data: any, seq: number) => void): void;
+    onEnd(handler: (error?: QrpcErrorInfo) => void): void;
+    cancel(): void;
 }
 
 interface PendingCall {
     resolve: (value: rpcResponse) => void;
     reject: (reason?: any) => void;
     timer?: ReturnType<typeof setTimeout>;
+}
+
+interface CancelWaiter {
+    resolve: (value: QrpcCancelAckMessageV2) => void;
+    reject: (reason?: any) => void;
+    timer?: ReturnType<typeof setTimeout>;
+}
+
+interface ClientStreamState {
+    stream: QrpcClientStream;
+    dataHandler?: (data: any, seq: number) => void;
+    endHandler?: (error?: QrpcErrorInfo) => void;
+    pendingData: Array<{ data: any; seq: number }>;
+    ended: boolean;
+    endError?: QrpcErrorInfo;
 }
 
 const delay = (ms: number) => new Promise<void>(resolve => {
@@ -60,16 +110,11 @@ const delay = (ms: number) => new Promise<void>(resolve => {
 });
 
 /**
- * WebSocket transport channel.
+ * WebSocket transport channel using protocol v2.
  *
- * All calls are multiplexed over a single socket and correlated by
- * `rpcRequest.id`. Binary data travels in both directions via the scheme B frame
- * codec ({@link encodeFrame} / {@link decodeFrame}).
- *
- * Auto-reconnect can be set at construction time or changed later with
- * {@link setAutoReconnect}. In-flight calls are always rejected when the socket
- * drops; the auto-reconnect behaviour only keeps the connection alive for
- * subsequent calls.
+ * All calls are multiplexed over a single socket and correlated by id. The
+ * channel supports server push (call), notify, cancel, heartbeat/ping-pong and
+ * server-to-client streams.
  */
 export class WebSocketChannel implements QrpcClientTransport {
     public readonly type = 'websocket' as const;
@@ -78,16 +123,28 @@ export class WebSocketChannel implements QrpcClientTransport {
     private socket?: WebSocketLike;
     private connecting?: Promise<void>;
     private readonly pending = new Map<string, PendingCall>();
+    private readonly cancelWaiters = new Map<string, CancelWaiter>();
+    private readonly streams = new Map<string, ClientStreamState>();
     private sendChain: Promise<void> = Promise.resolve();
     private closedByUser = false;
     private reconnectAttempts = 0;
     private pushHandler?: QrpcPushHandler;
+    private streamHandler?: (stream: QrpcClientStream) => void;
+
+    private heartbeatTimer?: ReturnType<typeof setInterval>;
+    private heartbeatTimeoutTimer?: ReturnType<typeof setTimeout>;
+    private pingId?: string;
 
     private autoReconnect: boolean;
     private readonly reconnectInterval: number;
+    private readonly maxReconnectInterval: number;
     private readonly maxReconnectAttempts: number;
     private readonly requestTimeout: number;
     private readonly binaryType: WsBinaryType;
+    private readonly maxPending: number;
+    private readonly maxBufferedBytes: number;
+    private readonly heartbeatInterval: number;
+    private readonly heartbeatTimeout: number;
     private readonly protocols?: string | string[];
     private readonly socketFactory: (url: string, protocols?: string | string[]) => WebSocketLike;
     private readonly callbacks: Pick<WebSocketChannelOptions, 'onOpen' | 'onClose' | 'onError'>;
@@ -95,9 +152,14 @@ export class WebSocketChannel implements QrpcClientTransport {
     constructor(private readonly url: string, options: WebSocketChannelOptions = {}) {
         this.autoReconnect = options.autoReconnect ?? false;
         this.reconnectInterval = options.reconnectInterval ?? 1000;
+        this.maxReconnectInterval = options.maxReconnectInterval ?? 30000;
         this.maxReconnectAttempts = options.maxReconnectAttempts ?? Infinity;
         this.requestTimeout = options.requestTimeout ?? 30000;
         this.binaryType = options.binaryType ?? 'blob';
+        this.maxPending = options.maxPending ?? 1024;
+        this.maxBufferedBytes = options.maxBufferedBytes ?? 32 * 1024 * 1024;
+        this.heartbeatInterval = options.heartbeatInterval ?? 15000;
+        this.heartbeatTimeout = options.heartbeatTimeout ?? 5000;
         this.protocols = options.protocols;
         this.callbacks = { onOpen: options.onOpen, onClose: options.onClose, onError: options.onError };
 
@@ -120,12 +182,13 @@ export class WebSocketChannel implements QrpcClientTransport {
         return this.autoReconnect;
     }
 
-    /**
-     * Register the handler for server-initiated calls (push). The handler runs
-     * locally and its return value is sent back to the server.
-     */
     public onCall(handler: QrpcPushHandler): void {
         this.pushHandler = handler;
+    }
+
+    /** Register a handler for server-initiated streams. */
+    public onStream(handler: (stream: QrpcClientStream) => void): void {
+        this.streamHandler = handler;
     }
 
     public connect(): Promise<void> {
@@ -134,7 +197,15 @@ export class WebSocketChannel implements QrpcClientTransport {
     }
 
     public async send(req: rpcRequest): Promise<rpcResponse> {
-        const message: QrpcMessage = { kind: 'call', id: req.id, request: req };
+        const message: QrpcCallMessageV2 = {
+            v: QRPC_PROTOCOL_VERSION,
+            type: 'call',
+            id: req.id,
+            service: req.additionID,
+            method: req.method,
+            args: req.args,
+            meta: this.requestTimeout > 0 ? { timeout: this.requestTimeout } : undefined,
+        };
         const frame = await encodeFrame(message);
 
         return new Promise<rpcResponse>((resolve, reject) => {
@@ -145,6 +216,22 @@ export class WebSocketChannel implements QrpcClientTransport {
                     code: QrpcErrorCode.DUPLICATE_REQUEST_ID,
                     message: `Duplicate RPC id '${req.id}'.`,
                     origin: 'local',
+                }));
+                return;
+            }
+            if (this.pending.size >= this.maxPending) {
+                reject(new QrpcError({
+                    code: QrpcErrorCode.OVERLOADED,
+                    message: `Too many in-flight calls (${this.pending.size}).`,
+                    origin: 'local',
+                }));
+                return;
+            }
+            if (this.socket && (this.socket.bufferedAmount ?? 0) > this.maxBufferedBytes) {
+                reject(new QrpcError({
+                    code: QrpcErrorCode.OVERLOADED,
+                    message: 'WebSocket send buffer is full.',
+                    origin: 'transport',
                 }));
                 return;
             }
@@ -163,8 +250,6 @@ export class WebSocketChannel implements QrpcClientTransport {
             }
             this.pending.set(req.id, call);
 
-            // The timeout above also covers connecting/reconnecting, so a stuck
-            // connection can never leave the caller waiting forever.
             this.ensureOpen()
                 .then(() => this.enqueueSend(async () => {
                     if (this.pending.get(req.id) !== call) {
@@ -188,6 +273,89 @@ export class WebSocketChannel implements QrpcClientTransport {
         });
     }
 
+    /** Fire-and-forget notification (no result expected). */
+    public async notify(method: string, args: any[] = [], additionID: string = 'default'): Promise<void> {
+        const message: QrpcNotifyMessageV2 = {
+            v: QRPC_PROTOCOL_VERSION,
+            type: 'notify',
+            service: additionID,
+            method,
+            args,
+        };
+        await this.sendRaw(message);
+    }
+
+    /** Request cooperative cancellation and await the server's ack. */
+    public async cancel(id: string, reason?: string): Promise<QrpcCancelAckMessageV2> {
+        await this.ensureOpen();
+        const message: QrpcCancelMessageV2 = {
+            v: QRPC_PROTOCOL_VERSION,
+            type: 'cancel',
+            id,
+            reason,
+        };
+        const frame = await encodeFrame(message);
+
+        const waiter = new Promise<QrpcCancelAckMessageV2>((resolve, reject) => {
+            const timeout = this.requestTimeout > 0 ? this.requestTimeout : 30000;
+            const entry: CancelWaiter = { resolve, reject };
+            entry.timer = setTimeout(() => {
+                this.cancelWaiters.delete(id);
+                reject(new QrpcError({
+                    code: QrpcErrorCode.TIMEOUT,
+                    message: `Cancel ack timeout after ${timeout}ms.`,
+                    origin: 'transport',
+                }));
+            }, timeout);
+            this.cancelWaiters.set(id, entry);
+        });
+
+        try {
+            await this.enqueueSend(async () => {
+                await this.waitForCapacity();
+                this.socket!.send(frame);
+            });
+        } catch (e) {
+            const entry = this.cancelWaiters.get(id);
+            if (entry) {
+                if (entry.timer) {
+                    clearTimeout(entry.timer);
+                }
+                this.cancelWaiters.delete(id);
+                entry.reject(e);
+            }
+        }
+
+        const ack = await waiter;
+        const call = this.pending.get(id);
+        if (call && (ack.status === 'cancelled' || ack.status === 'unknown')) {
+            this.pending.delete(id);
+            if (call.timer) {
+                clearTimeout(call.timer);
+            }
+            call.reject(new QrpcError({
+                code: QrpcErrorCode.CANCELLED,
+                message: `Call '${id}' cancelled.`,
+                origin: 'local',
+            }));
+        }
+        return ack;
+    }
+
+    public close(code?: number, reason?: string): void {
+        this.closedByUser = true;
+        this.connecting = undefined;
+        this.stopHeartbeat();
+        if (this.socket) {
+            this.socket.close(code, reason);
+        }
+        this.rejectAll(new QrpcError({
+            code: QrpcErrorCode.CONNECTION_CLOSED,
+            message: 'WebSocket channel closed.',
+            origin: 'local',
+        }));
+    }
+
     private enqueueSend(task: () => Promise<void>): Promise<void> {
         const run = this.sendChain.then(task, task);
         this.sendChain = run.then(() => undefined, () => undefined);
@@ -207,17 +375,21 @@ export class WebSocketChannel implements QrpcClientTransport {
         }
     }
 
-    public close(code?: number, reason?: string): void {
-        this.closedByUser = true;
-        this.connecting = undefined;
-        if (this.socket) {
-            this.socket.close(code, reason);
-        }
-        this.rejectAll(new QrpcError({
-            code: QrpcErrorCode.CONNECTION_CLOSED,
-            message: 'WebSocket channel closed.',
-            origin: 'local',
-        }));
+    private async sendRaw(message: QrpcMessageV2): Promise<void> {
+        const frame = await encodeFrame(message);
+        await this.enqueueSend(async () => {
+            if (!this.socket || this.socket.readyState !== WS_OPEN) {
+                throw new QrpcError({
+                    code: QrpcErrorCode.CONNECTION_CLOSED,
+                    message: 'WebSocket connection closed.',
+                    origin: 'transport',
+                });
+            }
+            await this.waitForCapacity();
+            if (this.socket && this.socket.readyState === WS_OPEN) {
+                this.socket.send(frame);
+            }
+        });
     }
 
     private ensureOpen(): Promise<void> {
@@ -229,6 +401,13 @@ export class WebSocketChannel implements QrpcClientTransport {
         }
         this.connecting = this.connectWithRetry();
         return this.connecting;
+    }
+
+    private backoffDelay(): number {
+        const exponent = Math.max(0, this.reconnectAttempts - 1);
+        const base = Math.min(this.reconnectInterval * Math.pow(2, exponent), this.maxReconnectInterval);
+        const jitter = 1 + (Math.random() * 0.4 - 0.2); // +/- 20%
+        return Math.max(0, Math.round(base * jitter));
     }
 
     private async connectWithRetry(): Promise<void> {
@@ -243,7 +422,7 @@ export class WebSocketChannel implements QrpcClientTransport {
                         throw e;
                     }
                     this.reconnectAttempts++;
-                    await delay(this.reconnectInterval);
+                    await delay(this.backoffDelay());
                 }
             }
             throw new QrpcError({
@@ -270,6 +449,7 @@ export class WebSocketChannel implements QrpcClientTransport {
 
             socket.onopen = () => {
                 settled = true;
+                this.startHeartbeat();
                 this.callbacks.onOpen?.();
                 resolve();
             };
@@ -303,9 +483,6 @@ export class WebSocketChannel implements QrpcClientTransport {
                     }));
                     return;
                 }
-                // Ignore close events from sockets that a reconnect already
-                // replaced; otherwise they would reject the new connection's
-                // in-flight calls and trigger a redundant reconnect.
                 if (isCurrent) {
                     this.handleClose();
                 }
@@ -314,12 +491,10 @@ export class WebSocketChannel implements QrpcClientTransport {
     }
 
     private handleMessage(data: any): void {
-        let message: QrpcMessage;
+        let message: QrpcMessageV2;
         try {
-            message = decodeFrame(data, this.binaryType) as QrpcMessage;
+            message = decodeFrame(data, this.binaryType) as QrpcMessageV2;
         } catch (e) {
-            // Protocol corruption: fail fast so pending calls are rejected instead
-            // of hanging until the request timeout.
             try {
                 this.socket?.close(1002, 'invalid frame');
             } catch (closeError) {
@@ -327,33 +502,109 @@ export class WebSocketChannel implements QrpcClientTransport {
             }
             return;
         }
-        if (!message || typeof message !== 'object') {
+
+        if (!isQrpcMessageV2(message)) {
+            try {
+                this.socket?.close(1002, 'invalid message');
+            } catch (closeError) {
+                // ignore
+            }
             return;
         }
 
-        if (message.kind === 'result') {
-            const call = this.pending.get(message.id);
-            if (!call) {
+        switch (message.type) {
+            case 'result': {
+                const call = this.pending.get(message.id);
+                if (!call) {
+                    return;
+                }
+                this.pending.delete(message.id);
+                if (call.timer) {
+                    clearTimeout(call.timer);
+                }
+                call.resolve(this.toRpcResponse(message));
                 return;
             }
-            this.pending.delete(message.id);
-            if (call.timer) {
-                clearTimeout(call.timer);
+            case 'call': {
+                const request: rpcRequest = {
+                    mjRPCClient: '2.0',
+                    method: message.method,
+                    args: message.args ?? [],
+                    additionID: message.service ?? 'default',
+                    id: message.id,
+                };
+                void this.handleIncomingCall(message.id, request);
+                return;
             }
-            call.resolve(message.response);
-            return;
-        }
-
-        if (message.kind === 'call') {
-            void this.handleIncomingCall(message.id, message.request);
+            case 'ping': {
+                void this.sendRaw({
+                    v: QRPC_PROTOCOL_VERSION,
+                    type: 'pong',
+                    id: message.id,
+                }).catch(() => undefined);
+                return;
+            }
+            case 'pong': {
+                this.handlePong(message.id);
+                return;
+            }
+            case 'cancel-ack': {
+                const entry = this.cancelWaiters.get(message.id);
+                if (entry) {
+                    if (entry.timer) {
+                        clearTimeout(entry.timer);
+                    }
+                    this.cancelWaiters.delete(message.id);
+                    entry.resolve(message);
+                }
+                return;
+            }
+            case 'stream-open': {
+                this.handleStreamOpen(message);
+                return;
+            }
+            case 'stream-data': {
+                this.handleStreamData(message);
+                return;
+            }
+            case 'stream-end': {
+                this.handleStreamEnd(message);
+                return;
+            }
+            case 'stream-cancel': {
+                const state = this.streams.get(message.id);
+                if (state) {
+                    state.ended = true;
+                    state.endError = {
+                        code: QrpcErrorCode.CONNECTION_CLOSED,
+                        message: 'Stream cancelled by server.',
+                        origin: 'remote',
+                    };
+                    state.endHandler?.(state.endError);
+                    this.streams.delete(message.id);
+                }
+                return;
+            }
+            default:
+                return;
         }
     }
 
+    private toRpcResponse(message: QrpcResultMessageV2): rpcResponse {
+        if (message.error) {
+            return { isErr: true, error: message.error };
+        }
+        return { isErr: false, remoteReturned: message.result };
+    }
+
     private async handleIncomingCall(id: string, request: rpcRequest): Promise<void> {
-        let response: rpcResponse;
+        let result: QrpcResultMessageV2;
+
         if (!this.pushHandler) {
-            response = {
-                isErr: true,
+            result = {
+                v: QRPC_PROTOCOL_VERSION,
+                type: 'result',
+                id,
                 error: {
                     code: QrpcErrorCode.METHOD_NOT_FOUND,
                     message: 'No server-push handler registered on this client.',
@@ -362,41 +613,170 @@ export class WebSocketChannel implements QrpcClientTransport {
             };
         } else {
             try {
-                response = await this.pushHandler(request);
+                const response = await this.pushHandler(request);
+                result = response.isErr
+                    ? {
+                        v: QRPC_PROTOCOL_VERSION,
+                        type: 'result',
+                        id,
+                        error: response.error ?? {
+                            code: QrpcErrorCode.INTERNAL_ERROR,
+                            message: 'Server push failed.',
+                            origin: 'remote',
+                        },
+                    }
+                    : {
+                        v: QRPC_PROTOCOL_VERSION,
+                        type: 'result',
+                        id,
+                        result: response.remoteReturned,
+                    };
             } catch (e) {
-                if (e instanceof QrpcError) {
-                    response = { isErr: true, error: { ...e.toInfo(), origin: 'remote' } };
-                } else {
-                    response = {
-                        isErr: true,
-                        error: {
+                result = {
+                    v: QRPC_PROTOCOL_VERSION,
+                    type: 'result',
+                    id,
+                    error: e instanceof QrpcError
+                        ? { ...e.toInfo(), origin: 'remote' }
+                        : {
                             code: QrpcErrorCode.INTERNAL_ERROR,
                             message: 'Error occours in server-push handler.',
                             origin: 'remote',
                             data: serializationError(e),
                         },
-                    };
-                }
+                };
             }
         }
 
         try {
-            const frame = await encodeFrame({ kind: 'result', id, response } as QrpcMessage);
-            await this.enqueueSend(async () => {
-                if (!this.socket || this.socket.readyState !== WS_OPEN) {
-                    return;
-                }
-                await this.waitForCapacity();
-                if (this.socket && this.socket.readyState === WS_OPEN) {
-                    this.socket.send(frame);
-                }
-            });
+            await this.sendRaw(result);
         } catch (e) {
             // Socket gone; drop the result.
         }
     }
 
+    private handleStreamOpen(message: QrpcStreamOpenMessageV2): void {
+        const state: ClientStreamState = {
+            stream: undefined as any,
+            pendingData: [],
+            ended: false,
+        };
+
+        const stream: QrpcClientStream = {
+            id: message.id,
+            meta: message.meta,
+            onData: handler => {
+                state.dataHandler = handler;
+                for (const item of state.pendingData) {
+                    handler(item.data, item.seq);
+                }
+                state.pendingData = [];
+            },
+            onEnd: handler => {
+                state.endHandler = handler;
+                if (state.ended) {
+                    handler(state.endError);
+                }
+            },
+            cancel: () => {
+                void this.sendRaw({
+                    v: QRPC_PROTOCOL_VERSION,
+                    type: 'stream-cancel',
+                    id: message.id,
+                }).catch(() => undefined);
+            },
+        };
+
+        state.stream = stream;
+        this.streams.set(message.id, state);
+
+        if (this.streamHandler) {
+            this.streamHandler(stream);
+        } else {
+            stream.cancel();
+        }
+    }
+
+    private handleStreamData(message: QrpcStreamDataMessageV2): void {
+        const state = this.streams.get(message.id);
+        if (!state) {
+            return;
+        }
+        if (state.dataHandler) {
+            state.dataHandler(message.data, message.seq);
+        } else {
+            state.pendingData.push({ data: message.data, seq: message.seq });
+        }
+    }
+
+    private handleStreamEnd(message: QrpcStreamEndMessageV2): void {
+        const state = this.streams.get(message.id);
+        if (!state) {
+            return;
+        }
+        state.ended = true;
+        state.endError = message.error;
+        state.endHandler?.(message.error);
+        this.streams.delete(message.id);
+    }
+
+    private startHeartbeat(): void {
+        this.stopHeartbeat();
+        if (this.heartbeatInterval <= 0) {
+            return;
+        }
+
+        this.heartbeatTimer = setInterval(() => {
+            if (this.pingId !== undefined) {
+                return;
+            }
+            this.pingId = getUniqueID();
+            void this.sendRaw({
+                v: QRPC_PROTOCOL_VERSION,
+                type: 'ping',
+                id: this.pingId,
+            } satisfies QrpcPingMessageV2).catch(() => undefined);
+
+            this.heartbeatTimeoutTimer = setTimeout(() => {
+                this.pingId = undefined;
+                try {
+                    this.socket?.close(4000, 'heartbeat timeout');
+                } catch (e) {
+                    // ignore
+                }
+            }, this.heartbeatTimeout);
+        }, this.heartbeatInterval);
+
+        if (typeof (this.heartbeatTimer as any).unref === 'function') {
+            (this.heartbeatTimer as any).unref();
+        }
+    }
+
+    private stopHeartbeat(): void {
+        if (this.heartbeatTimer) {
+            clearInterval(this.heartbeatTimer);
+            this.heartbeatTimer = undefined;
+        }
+        if (this.heartbeatTimeoutTimer) {
+            clearTimeout(this.heartbeatTimeoutTimer);
+            this.heartbeatTimeoutTimer = undefined;
+        }
+        this.pingId = undefined;
+    }
+
+    private handlePong(id?: string): void {
+        if (id !== undefined && this.pingId !== undefined && id !== this.pingId) {
+            return;
+        }
+        this.pingId = undefined;
+        if (this.heartbeatTimeoutTimer) {
+            clearTimeout(this.heartbeatTimeoutTimer);
+            this.heartbeatTimeoutTimer = undefined;
+        }
+    }
+
     private handleClose(): void {
+        this.stopHeartbeat();
         this.rejectAll(new QrpcError({
             code: QrpcErrorCode.CONNECTION_CLOSED,
             message: 'WebSocket connection closed.',
@@ -415,5 +795,13 @@ export class WebSocketChannel implements QrpcClientTransport {
             call.reject(reason);
         }
         this.pending.clear();
+
+        for (const waiter of this.cancelWaiters.values()) {
+            if (waiter.timer) {
+                clearTimeout(waiter.timer);
+            }
+            waiter.reject(reason);
+        }
+        this.cancelWaiters.clear();
     }
 }

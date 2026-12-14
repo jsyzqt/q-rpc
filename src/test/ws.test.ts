@@ -21,6 +21,10 @@ class TestService {
         return buf;
     }
 
+    async echoFloat32(view: Float32Array) {
+        return view;
+    }
+
     async makeBinary() {
         return Buffer.from([1, 2, 3, 4]);
     }
@@ -96,6 +100,10 @@ const main = async () => {
         await firstDuplicate;
 
         assert.deepStrictEqual(await toBytes(await rpc.echoBinary(Buffer.from([1, 2, 3]))), [1, 2, 3], 'binary in -> out');
+
+        const wsF32 = await rpc.echoFloat32(new Float32Array([1.5, 2.5]));
+        assert.ok(wsF32 instanceof Float32Array, 'Float32Array type restored over WS');
+        assert.deepStrictEqual([...wsF32], [1.5, 2.5], 'Float32Array values over WS');
         assert.deepStrictEqual(await toBytes(await rpc.makeBinary()), [1, 2, 3, 4], 'binary out only');
 
         const nested = await rpc.nested({

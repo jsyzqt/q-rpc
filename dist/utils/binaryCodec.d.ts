@@ -1,7 +1,22 @@
 export declare const BINARY_PLACEHOLDER_PREFIX = "__qrpc_binary_data_id_";
+export interface QrpcBinaryMeta {
+    /** Original JS binary type, e.g. 'Uint8Array', 'Float32Array', 'Buffer', 'Blob', 'File'. */
+    type: string;
+    /** Byte length. */
+    length: number;
+    /** Element count for typed arrays. */
+    elementCount?: number;
+    /** Endianness of the source typed-array data. */
+    littleEndian?: boolean;
+    /** File name for File values. */
+    name?: string;
+    /** MIME type for Blob/File values. */
+    mime?: string;
+}
 export interface QrpcBinaryItem {
     id: string;
     data: any;
+    meta?: QrpcBinaryMeta;
 }
 /**
  * Detect a value that carries raw binary data. Works both in browsers and Node:
@@ -24,10 +39,10 @@ export declare const extractBinary: (input: any) => {
 };
 /**
  * Deep-clone `payload`, replacing placeholder ids back with the binary values
- * supplied in `binaries`. The binary values are kept as-is (Buffer stays Buffer,
- * Blob stays Blob), so it works on both the server and the browser.
+ * supplied in `binaries`. When metadata is available the original binary type
+ * (typed array, ArrayBuffer, Buffer, Blob/File) is restored.
  */
-export declare const restoreBinary: (payload: any, binaries: QrpcBinaryItem[] | Map<string, any>) => any;
+export declare const restoreBinary: (payload: any, binaries: QrpcBinaryItem[] | Map<string, QrpcBinaryItem>) => any;
 /**
  * Normalize any supported binary value into a Blob so it can be appended to a
  * (browser or Node 18+) FormData instance.

@@ -128,6 +128,13 @@ class QrpcClientFactory {
             }
         });
     }
+    /**
+     * Strongly typed variant of {@link load}: methods are mapped to async
+     * functions and non-function properties are excluded.
+     */
+    loadRemote() {
+        return this.load();
+    }
     load() {
         const methodCache = new Map();
         // These properties are touched implicitly by `await`, `console.log` and

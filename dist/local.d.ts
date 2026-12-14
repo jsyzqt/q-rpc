@@ -5,6 +5,9 @@ export declare class Qrpclient {
     constructor(rpcChannel: QrpcChannel);
     remoteCall(method: string, args: any[], additionID: string): Promise<rpcCallback>;
 }
+export type Remote<T> = {
+    [K in keyof T as K extends string ? T[K] extends (...args: any[]) => any ? K : never : never]: T[K] extends (...args: infer A) => infer R ? (...args: A) => Promise<Awaited<R>> : never;
+};
 export declare class QrpcClientFactory {
     private readonly client;
     private readonly rpcChannel;
@@ -22,6 +25,11 @@ export declare class QrpcClientFactory {
     expose<T>(service: T, options?: {
         methods?: string[];
     }): void;
+    /**
+     * Strongly typed variant of {@link load}: methods are mapped to async
+     * functions and non-function properties are excluded.
+     */
+    loadRemote<T>(): Remote<T>;
     load<T>(): T;
 }
 //# sourceMappingURL=local.d.ts.map

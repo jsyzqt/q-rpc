@@ -1,5 +1,6 @@
 // Browser-friendly client entry point. Must not import server transports.
 export { Qrpclient, QrpcClientFactory, QrpcClientFactory as clientFactory } from './local';
+export type { Remote } from './local';
 
 export { QrpcError, QrpcErrorCode } from './errors';
 export type { QrpcErrorInfo, QrpcErrorOptions, QrpcErrorOrigin } from './errors';

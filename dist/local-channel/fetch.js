@@ -61,6 +61,12 @@ class FetchChannel {
                 for (const item of binaries) {
                     form.append(item.id, (0, binaryCodec_1.toBlob)(item.data), item.id);
                 }
+                if (binaries.length > 0) {
+                    form.append('rpc-meta', JSON.stringify(binaries.map(item => { var _a; return ({
+                        id: item.id,
+                        ...((_a = item.meta) !== null && _a !== void 0 ? _a : {}),
+                    }); })));
+                }
                 form.append('rpc-json', JSON.stringify(payload));
                 res = await fetchImpl(this.url, {
                     method: 'POST',
@@ -121,13 +127,27 @@ class FetchChannel {
             const form = await res.formData();
             const jsonText = form.get('rpc-json');
             const payload = typeof jsonText === 'string' ? JSON.parse(jsonText) : jsonText;
-            const binaries = [];
-            form.forEach((value, key) => {
-                if (key === 'rpc-json') {
-                    return;
+            const metaText = form.get('rpc-meta');
+            const metaList = typeof metaText === 'string' ? JSON.parse(metaText) : [];
+            const metaById = new Map();
+            for (const meta of metaList) {
+                if (meta && meta.id) {
+                    metaById.set(meta.id, meta);
                 }
-                binaries.push({ id: key, data: value });
+            }
+            const entries = [];
+            form.forEach((value, key) => {
+                if (key !== 'rpc-json' && key !== 'rpc-meta') {
+                    entries.push([key, value]);
+                }
             });
+            const binaries = [];
+            for (const [key, value] of entries) {
+                const data = (typeof Blob !== 'undefined' && value instanceof Blob)
+                    ? await value.arrayBuffer()
+                    : value;
+                binaries.push({ id: key, data, meta: metaById.get(key) });
+            }
             return (0, binaryCodec_1.restoreBinary)(payload, binaries);
         }
         let raw = '';

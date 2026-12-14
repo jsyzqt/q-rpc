@@ -1,6 +1,6 @@
 import { QrpcClientTransport, rpcRequest, rpcResponse } from '../interfaces';
 import { QrpcError, QrpcErrorCode } from '../errors';
-import { extractBinary, restoreBinary, toBlob, QrpcBinaryItem } from '../utils/binaryCodec';
+import { extractBinary, restoreBinary, toBlob, QrpcBinaryItem, QrpcBinaryMeta } from '../utils/binaryCodec';
 
 // Structural types so the emitted declarations do not depend on the DOM lib.
 export interface QrpcAbortSignal {
@@ -126,6 +126,12 @@ export class FetchChannel implements QrpcClientTransport {
                 for (const item of binaries) {
                     form.append(item.id, toBlob(item.data), item.id);
                 }
+                if (binaries.length > 0) {
+                    form.append('rpc-meta', JSON.stringify(binaries.map(item => ({
+                        id: item.id,
+                        ...(item.meta ?? {}),
+                    }))));
+                }
                 form.append('rpc-json', JSON.stringify(payload));
                 res = await fetchImpl(this.url, {
                     method: 'POST',
@@ -186,13 +192,29 @@ export class FetchChannel implements QrpcClientTransport {
             const jsonText = form.get('rpc-json');
             const payload = typeof jsonText === 'string' ? JSON.parse(jsonText) : jsonText;
 
-            const binaries: QrpcBinaryItem[] = [];
-            form.forEach((value, key) => {
-                if (key === 'rpc-json') {
-                    return;
+            const metaText = form.get('rpc-meta');
+            const metaList: Array<QrpcBinaryMeta & { id: string }> = typeof metaText === 'string' ? JSON.parse(metaText) : [];
+            const metaById = new Map<string, QrpcBinaryMeta>();
+            for (const meta of metaList) {
+                if (meta && meta.id) {
+                    metaById.set(meta.id, meta);
                 }
-                binaries.push({ id: key, data: value });
+            }
+
+            const entries: [string, any][] = [];
+            form.forEach((value, key) => {
+                if (key !== 'rpc-json' && key !== 'rpc-meta') {
+                    entries.push([key, value]);
+                }
             });
+
+            const binaries: QrpcBinaryItem[] = [];
+            for (const [key, value] of entries) {
+                const data = (typeof Blob !== 'undefined' && value instanceof Blob)
+                    ? await value.arrayBuffer()
+                    : value;
+                binaries.push({ id: key, data, meta: metaById.get(key) });
+            }
 
             return restoreBinary(payload, binaries) as rpcResponse;
         }

@@ -20,7 +20,19 @@ class ChannelService {
     }
 
     async byteSize(buf: any) {
-        return buf?.length ?? 0;
+        if (buf == null) {
+            return 0;
+        }
+        if (typeof buf.byteLength === 'number') {
+            return buf.byteLength;
+        }
+        if (typeof buf.size === 'number') {
+            return buf.size;
+        }
+        if (typeof buf.length === 'number') {
+            return buf.length;
+        }
+        return 0;
     }
 
     async echoBytes(buf: any) {

@@ -3,6 +3,70 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.toBlob = exports.restoreBinary = exports.extractBinary = exports.isBinaryPlaceholder = exports.isBinaryData = exports.BINARY_PLACEHOLDER_PREFIX = void 0;
 const random_id_1 = require("./random-id");
 exports.BINARY_PLACEHOLDER_PREFIX = '__qrpc_binary_data_id_';
+const HOST_LITTLE_ENDIAN = (() => {
+    const buffer = new ArrayBuffer(2);
+    new DataView(buffer).setUint16(0, 1, true);
+    return new Uint8Array(buffer)[0] === 1;
+})();
+const typedArrayCtors = {};
+const registerTypedArray = (name, ctor) => {
+    if (typeof ctor !== 'undefined') {
+        typedArrayCtors[name] = ctor;
+    }
+};
+registerTypedArray('Int8Array', typeof Int8Array !== 'undefined' ? Int8Array : undefined);
+registerTypedArray('Uint8Array', typeof Uint8Array !== 'undefined' ? Uint8Array : undefined);
+registerTypedArray('Uint8ClampedArray', typeof Uint8ClampedArray !== 'undefined' ? Uint8ClampedArray : undefined);
+registerTypedArray('Int16Array', typeof Int16Array !== 'undefined' ? Int16Array : undefined);
+registerTypedArray('Uint16Array', typeof Uint16Array !== 'undefined' ? Uint16Array : undefined);
+registerTypedArray('Int32Array', typeof Int32Array !== 'undefined' ? Int32Array : undefined);
+registerTypedArray('Uint32Array', typeof Uint32Array !== 'undefined' ? Uint32Array : undefined);
+registerTypedArray('Float32Array', typeof Float32Array !== 'undefined' ? Float32Array : undefined);
+registerTypedArray('Float64Array', typeof Float64Array !== 'undefined' ? Float64Array : undefined);
+registerTypedArray('BigInt64Array', typeof BigInt64Array !== 'undefined' ? BigInt64Array : undefined);
+registerTypedArray('BigUint64Array', typeof BigUint64Array !== 'undefined' ? BigUint64Array : undefined);
+const tagName = (value) => {
+    var _a;
+    var _b;
+    const tag = Object.prototype.toString.call(value);
+    const match = /^\[object (.+)\]$/.exec(tag);
+    return match ? match[1] : ((_b = (_a = value === null || value === void 0 ? void 0 : value.constructor) === null || _a === void 0 ? void 0 : _a.name) !== null && _b !== void 0 ? _b : 'Uint8Array');
+};
+const describeBinary = (value) => {
+    if (typeof Buffer !== 'undefined' && Buffer.isBuffer(value)) {
+        return { type: 'Buffer', length: value.byteLength };
+    }
+    if (value instanceof ArrayBuffer) {
+        return { type: 'ArrayBuffer', length: value.byteLength };
+    }
+    if (value instanceof DataView) {
+        return { type: 'DataView', length: value.byteLength };
+    }
+    if (ArrayBuffer.isView(value)) {
+        const view = value;
+        const type = tagName(value);
+        const bytesPerElement = view.BYTES_PER_ELEMENT || 1;
+        const elementCount = typeof view.length === 'number'
+            ? view.length
+            : Math.floor(value.byteLength / bytesPerElement);
+        return {
+            type,
+            length: value.byteLength,
+            elementCount,
+            littleEndian: HOST_LITTLE_ENDIAN,
+        };
+    }
+    if (typeof Blob !== 'undefined' && value instanceof Blob) {
+        const isFile = typeof File !== 'undefined' && value instanceof File;
+        return {
+            type: isFile ? 'File' : 'Blob',
+            length: value.size,
+            name: isFile ? value.name : undefined,
+            mime: value.type || undefined,
+        };
+    }
+    return { type: 'Uint8Array', length: 0 };
+};
 /**
  * Detect a value that carries raw binary data. Works both in browsers and Node:
  * ArrayBuffer, any typed array / DataView / Node Buffer, Blob / File.
@@ -57,7 +121,7 @@ const SET_TAG = '__qrpc_encoded_set__';
 const walkExtract = (value, binaries, seen) => {
     if ((0, exports.isBinaryData)(value)) {
         const id = `${exports.BINARY_PLACEHOLDER_PREFIX}${(0, random_id_1.getUniqueID)()}`;
-        binaries.push({ id, data: value });
+        binaries.push({ id, data: value, meta: describeBinary(value) });
         return id;
     }
     if (Array.isArray(value)) {
@@ -165,6 +229,85 @@ const extractBinary = (input) => {
     return { payload, binaries };
 };
 exports.extractBinary = extractBinary;
+const swapBytes = (bytes, elementSize) => {
+    if (elementSize <= 1) {
+        return bytes;
+    }
+    const out = new Uint8Array(bytes);
+    for (let i = 0; i + elementSize <= out.length; i += elementSize) {
+        for (let a = 0, b = elementSize - 1; a < b; a++, b--) {
+            const tmp = out[i + a];
+            out[i + a] = out[i + b];
+            out[i + b] = tmp;
+        }
+    }
+    return out;
+};
+const asBytes = (data) => {
+    if (data instanceof Uint8Array) {
+        return data;
+    }
+    if (data instanceof ArrayBuffer) {
+        return new Uint8Array(data);
+    }
+    if (ArrayBuffer.isView(data)) {
+        return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    }
+    return undefined;
+};
+const materializeBinary = (data, meta) => {
+    var _a, _b;
+    if (!meta) {
+        return data;
+    }
+    const bytes = asBytes(data);
+    if (!bytes) {
+        // e.g. a Blob that the caller has not read into bytes yet
+        return data;
+    }
+    switch (meta.type) {
+        case 'ArrayBuffer':
+            return new Uint8Array(bytes).buffer;
+        case 'DataView': {
+            const copy = new Uint8Array(bytes);
+            return new DataView(copy.buffer);
+        }
+        case 'Buffer':
+            return typeof Buffer !== 'undefined' ? Buffer.from(bytes) : bytes;
+        case 'Blob':
+        case 'File': {
+            if (typeof Blob === 'undefined') {
+                return bytes;
+            }
+            const blob = new Blob([bytes], meta.mime ? { type: meta.mime } : undefined);
+            if (meta.type === 'File' && typeof File !== 'undefined') {
+                try {
+                    return new File([bytes], (_a = meta.name) !== null && _a !== void 0 ? _a : 'blob', meta.mime ? { type: meta.mime } : undefined);
+                }
+                catch (e) {
+                    return blob;
+                }
+            }
+            return blob;
+        }
+        default: {
+            const Ctor = typedArrayCtors[meta.type];
+            if (!Ctor) {
+                return bytes;
+            }
+            const bytesPerElement = Ctor.BYTES_PER_ELEMENT || 1;
+            const elementCount = (_b = meta.elementCount) !== null && _b !== void 0 ? _b : Math.floor(bytes.byteLength / bytesPerElement);
+            let source = bytes;
+            if (bytesPerElement > 1
+                && meta.littleEndian !== undefined
+                && meta.littleEndian !== HOST_LITTLE_ENDIAN) {
+                source = swapBytes(bytes, bytesPerElement);
+            }
+            const copy = new Uint8Array(source);
+            return new Ctor(copy.buffer, 0, elementCount);
+        }
+    }
+};
 const toBinaryMap = (binaries) => {
     if (binaries instanceof Map) {
         return binaries;
@@ -172,14 +315,15 @@ const toBinaryMap = (binaries) => {
     const map = new Map();
     for (const item of binaries) {
         if (item && item.id !== undefined) {
-            map.set(item.id, item.data);
+            map.set(item.id, item);
         }
     }
     return map;
 };
 const walkRestore = (value, binaries) => {
     if ((0, exports.isBinaryPlaceholder)(value)) {
-        return binaries.has(value) ? binaries.get(value) : value;
+        const item = binaries.get(value);
+        return item ? materializeBinary(item.data, item.meta) : value;
     }
     if (Array.isArray(value)) {
         return value.map(v => walkRestore(v, binaries));
@@ -207,8 +351,8 @@ const walkRestore = (value, binaries) => {
 };
 /**
  * Deep-clone `payload`, replacing placeholder ids back with the binary values
- * supplied in `binaries`. The binary values are kept as-is (Buffer stays Buffer,
- * Blob stays Blob), so it works on both the server and the browser.
+ * supplied in `binaries`. When metadata is available the original binary type
+ * (typed array, ArrayBuffer, Buffer, Blob/File) is restored.
  */
 const restoreBinary = (payload, binaries) => {
     return walkRestore(payload, toBinaryMap(binaries));

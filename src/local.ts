@@ -77,6 +77,15 @@ export class Qrpclient {
     }
 }
 
+export type Remote<T> = {
+    [K in keyof T as K extends string
+        ? T[K] extends (...args: any[]) => any ? K : never
+        : never]:
+        T[K] extends (...args: infer A) => infer R
+            ? (...args: A) => Promise<Awaited<R>>
+            : never;
+};
+
 export class QrpcClientFactory {
     private readonly client: Qrpclient;
     private readonly rpcChannel: QrpcChannel;
@@ -138,6 +147,14 @@ export class QrpcClientFactory {
                 };
             }
         });
+    }
+
+    /**
+     * Strongly typed variant of {@link load}: methods are mapped to async
+     * functions and non-function properties are excluded.
+     */
+    public loadRemote<T>(): Remote<T> {
+        return this.load<Remote<T>>();
     }
 
     public load<T>(): T {

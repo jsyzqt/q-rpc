@@ -1,3 +1,4 @@
+import { QrpcBinaryMeta } from './binaryCodec';
 /**
  * Scheme B framing for a single RPC message carried in one WebSocket binary frame:
  *
@@ -9,10 +10,9 @@
  * ~33% overhead of base64.
  */
 export type WsBinaryType = 'uint8array' | 'arraybuffer' | 'blob';
-export interface WsFrameBinaryMeta {
+export type WsFrameBinaryMeta = {
     id: string;
-    length: number;
-}
+} & QrpcBinaryMeta;
 export declare const toUint8Array: (data: any) => Promise<Uint8Array>;
 export declare const encodeFrame: (payload: any) => Promise<Uint8Array>;
 export declare const decodeFrame: (data: any, binaryType?: WsBinaryType) => any;

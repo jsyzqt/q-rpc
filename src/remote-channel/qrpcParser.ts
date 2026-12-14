@@ -2,7 +2,7 @@ import { Readable } from 'stream';
 import bodyParser from 'body-parser';
 import asyncHandler from 'express-async-handler';
 import multer from 'multer';
-import { extractBinary, restoreBinary, toBlob, QrpcBinaryItem } from '../utils/binaryCodec';
+import { extractBinary, restoreBinary, toBlob, QrpcBinaryItem, QrpcBinaryMeta } from '../utils/binaryCodec';
 import { QrpcDispatcher, rpcRequest, rpcResponse } from '../interfaces';
 import { httpStatusForError, QrpcError, QrpcErrorCode } from '../errors';
 import { serializationError } from '../utils/serializationError';
@@ -95,6 +95,12 @@ const respond = async (res: any, rpcRes: rpcResponse): Promise<void> => {
     for (const item of binaries) {
         form.append(item.id, toBlob(item.data), item.id);
     }
+    if (binaries.length > 0) {
+        form.append('rpc-meta', JSON.stringify(binaries.map(item => ({
+            id: item.id,
+            ...(item.meta ?? {}),
+        }))));
+    }
     form.append('rpc-json', JSON.stringify(payload));
 
     const response = new Response(form);
@@ -125,7 +131,18 @@ const runMethods = async (qrpcServer: QrpcDispatcher, req: any, res: any, rpcReq
 const decodeRequest = (req: any): rpcRequest => {
     if (isMultipartRequest(req)) {
         const raw = JSON.parse(req.body['rpc-json']);
-        const binaries: QrpcBinaryItem[] = ((req.files as any[]) || []).map(f => ({ id: f.fieldname, data: f.buffer }));
+        const metaList: QrpcBinaryMeta[] = req.body['rpc-meta'] ? JSON.parse(req.body['rpc-meta']) : [];
+        const metaById = new Map<string, QrpcBinaryMeta>();
+        for (const meta of metaList) {
+            if (meta && (meta as any).id) {
+                metaById.set((meta as any).id, meta);
+            }
+        }
+        const binaries: QrpcBinaryItem[] = ((req.files as any[]) || []).map(f => ({
+            id: f.fieldname,
+            data: f.buffer,
+            meta: metaById.get(f.fieldname),
+        }));
         return restoreBinary(raw, binaries) as rpcRequest;
     }
     // JSON path: still run restoreBinary so encoded Map/Set (and any placeholders)

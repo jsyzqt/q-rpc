@@ -59,6 +59,12 @@ const respond = async (res, rpcRes) => {
     for (const item of binaries) {
         form.append(item.id, (0, binaryCodec_1.toBlob)(item.data), item.id);
     }
+    if (binaries.length > 0) {
+        form.append('rpc-meta', JSON.stringify(binaries.map(item => { var _a; return ({
+            id: item.id,
+            ...((_a = item.meta) !== null && _a !== void 0 ? _a : {}),
+        }); })));
+    }
     form.append('rpc-json', JSON.stringify(payload));
     const response = new Response(form);
     res.setHeader('Content-Type', response.headers.get('content-type') || 'multipart/form-data');
@@ -85,7 +91,18 @@ const runMethods = async (qrpcServer, req, res, rpcReq) => {
 const decodeRequest = (req) => {
     if (isMultipartRequest(req)) {
         const raw = JSON.parse(req.body['rpc-json']);
-        const binaries = (req.files || []).map(f => ({ id: f.fieldname, data: f.buffer }));
+        const metaList = req.body['rpc-meta'] ? JSON.parse(req.body['rpc-meta']) : [];
+        const metaById = new Map();
+        for (const meta of metaList) {
+            if (meta && meta.id) {
+                metaById.set(meta.id, meta);
+            }
+        }
+        const binaries = (req.files || []).map(f => ({
+            id: f.fieldname,
+            data: f.buffer,
+            meta: metaById.get(f.fieldname),
+        }));
         return (0, binaryCodec_1.restoreBinary)(raw, binaries);
     }
     // JSON path: still run restoreBinary so encoded Map/Set (and any placeholders)
