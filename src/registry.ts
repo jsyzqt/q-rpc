@@ -1,5 +1,6 @@
 import { qRPCServer, QRPCServerOptions } from './remote';
 import { QrpcDispatcher, rpcRequest, rpcResponse } from './interfaces';
+import { QrpcErrorCode } from './errors';
 
 const toDispatcher = (service: any, options?: QRPCServerOptions): QrpcDispatcher => {
     if (service && typeof service.parseMethod === 'function' && typeof service.checkRequestType === 'function') {
@@ -49,8 +50,11 @@ export class QrpcServiceRegistry implements QrpcDispatcher {
         if (!dispatcher) {
             return Promise.resolve({
                 isErr: true,
-                errCode: 404,
-                errMsg: `No service registered for additionID '${reqData.additionID}'.`,
+                error: {
+                    code: QrpcErrorCode.SERVICE_NOT_FOUND,
+                    message: `No service registered for additionID '${reqData.additionID}'.`,
+                    origin: 'remote',
+                },
             });
         }
         return dispatcher.parseMethod(reqData, ...args);

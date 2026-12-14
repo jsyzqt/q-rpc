@@ -1,11 +1,14 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.createClientTransport = exports.DummyProtocol = exports.dummyChannel = exports.AxoisChannel = exports.WebSocketChannel = exports.FetchChannel = exports.clientFactory = exports.QrpcClientFactory = exports.Qrpclient = void 0;
+exports.createClientTransport = exports.DummyProtocol = exports.dummyChannel = exports.AxoisChannel = exports.WebSocketChannel = exports.FetchChannel = exports.QrpcErrorCode = exports.QrpcError = exports.clientFactory = exports.QrpcClientFactory = exports.Qrpclient = void 0;
 // Browser-friendly client entry point. Must not import server transports.
 var local_1 = require("./local");
 Object.defineProperty(exports, "Qrpclient", { enumerable: true, get: function () { return local_1.Qrpclient; } });
 Object.defineProperty(exports, "QrpcClientFactory", { enumerable: true, get: function () { return local_1.QrpcClientFactory; } });
 Object.defineProperty(exports, "clientFactory", { enumerable: true, get: function () { return local_1.QrpcClientFactory; } });
+var errors_1 = require("./errors");
+Object.defineProperty(exports, "QrpcError", { enumerable: true, get: function () { return errors_1.QrpcError; } });
+Object.defineProperty(exports, "QrpcErrorCode", { enumerable: true, get: function () { return errors_1.QrpcErrorCode; } });
 var fetch_1 = require("./local-channel/fetch");
 Object.defineProperty(exports, "FetchChannel", { enumerable: true, get: function () { return fetch_1.FetchChannel; } });
 var websocket_1 = require("./local-channel/websocket");

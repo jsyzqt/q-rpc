@@ -37,8 +37,9 @@ var __importStar = (this && this.__importStar) || (function () {
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.toUint8Array = exports.decodeFrame = exports.encodeFrame = exports.BINARY_PLACEHOLDER_PREFIX = exports.WsFrame = exports.BinaryCodec = void 0;
-// Environment-agnostic protocol: message types, binary codec and frame codec.
+// Environment-agnostic protocol: message types, error model, binary codec and frame codec.
 __exportStar(require("./interfaces"), exports);
+__exportStar(require("./errors"), exports);
 exports.BinaryCodec = __importStar(require("./utils/binaryCodec"));
 exports.WsFrame = __importStar(require("./utils/wsFrame"));
 var binaryCodec_1 = require("./utils/binaryCodec");

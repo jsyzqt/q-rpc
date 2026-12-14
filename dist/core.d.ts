@@ -1,6 +1,7 @@
 export * from './local';
 export * from './remote';
 export * from './interfaces';
+export * from './errors';
 export { QrpcServiceRegistry } from './registry';
 export * as ClientChannel from './local-channel';
 export { FetchChannel } from './local-channel/fetch';

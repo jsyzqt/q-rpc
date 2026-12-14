@@ -12,6 +12,7 @@ import { AxoisChannel, dummyChannel } from '../local-channel/http';
 import { DummyProtocol } from '../local-channel/dummyProtocol';
 import { FetchChannel } from '../local-channel/fetch';
 import { WebSocketChannel } from '../local-channel/websocket';
+import { QrpcErrorCode } from '../errors';
 
 class ChannelService {
     async add(a: number, b: number) {
@@ -99,7 +100,14 @@ const main = async () => {
         const limitServer = new qRPCServer<ChannelService>(service);
         limitApp.post('/rpc', QrpcParser.rpc(limitServer, undefined, { limits: { fileSize: 8 } }));
         limitApp.use((err: any, req: any, res: any, next: any) => {
-            res.status(413).json({ isErr: true, errCode: 413, errMsg: err?.message ?? 'too large' });
+            res.status(413).json({
+                isErr: true,
+                error: {
+                    code: QrpcErrorCode.INTERNAL_ERROR,
+                    message: err?.message ?? 'too large',
+                    origin: 'remote',
+                },
+            });
         });
         const { server: limitHttp, port: limitPort } = await listen(limitApp);
         try {

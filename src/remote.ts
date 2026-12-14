@@ -1,4 +1,5 @@
 import { QrpcDispatcher, rpcResponse, rpcRequest } from './interfaces';
+import { QrpcError, QrpcErrorCode } from './errors';
 import { serializationError } from './utils/serializationError';
 import { checkVariableType, VariableCheckUnitType } from './utils/typeCheck';
 
@@ -156,9 +157,21 @@ export class qRPCServer<T> implements QrpcDispatcher {
 
     public checkRequestType(reqData: rpcRequest){
         if (this.supportedClientVersions && reqData && !this.supportedClientVersions.includes(reqData.mjRPCClient)) {
-            throw new Error(`Unsupported client version '${reqData.mjRPCClient}'. Supported: ${this.supportedClientVersions.join(', ')}.`);
+            throw new QrpcError({
+                code: QrpcErrorCode.UNSUPPORTED_VERSION,
+                message: `Unsupported client version '${reqData.mjRPCClient}'. Supported: ${this.supportedClientVersions.join(', ')}.`,
+                origin: 'protocol',
+            });
         }
-        return checkVariableType(reqData, this.checkTypeList);
+        try {
+            return checkVariableType(reqData, this.checkTypeList);
+        } catch (e) {
+            throw new QrpcError({
+                code: QrpcErrorCode.INVALID_REQUEST,
+                message: (e as Error)?.message ?? 'Invalid request.',
+                origin: 'protocol',
+            });
+        }
     }
 
     // private checkRequestType(reqData: rpcRequest) {
@@ -244,26 +257,29 @@ export class qRPCServer<T> implements QrpcDispatcher {
                         };
                     }
                     catch (e) {
-                        // let serializedError: string|undefined;
-                        // if (isError(e)) {
-                        //     serializedError = JSON.stringify(e, Object.getOwnPropertyNames(e));
-                        // } else if (typeof e === 'string') {
-                        //     serializedError = e;
-                        // }
+                        if (e instanceof QrpcError) {
+                            return { isErr: true, error: { ...e.toInfo(), origin: 'remote' } };
+                        }
                         return {
                             isErr: true,
-                            errCode: 1,
-                            errMsg: 'Function throw an error.',
-                            remoteThrowed: serializationError(e)
-                        }
+                            error: {
+                                code: QrpcErrorCode.INTERNAL_ERROR,
+                                message: (e as any)?.message ?? 'Function throw an error.',
+                                origin: 'remote',
+                                data: serializationError(e),
+                            },
+                        };
                     }
                 }
             }
             return {
                 isErr: true,
-                errCode: 0,
-                errMsg: 'No specified Method.'
-            }
+                error: {
+                    code: QrpcErrorCode.METHOD_NOT_FOUND,
+                    message: 'No specified Method.',
+                    origin: 'remote',
+                },
+            };
         // } catch (e) {
             // return {
             //     isErr: true,

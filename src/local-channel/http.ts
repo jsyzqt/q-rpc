@@ -1,4 +1,5 @@
 import { rpcRequest, rpcResponse, QrpcChannel, QrpcClientTransport } from '../interfaces';
+import { QrpcError, QrpcErrorCode } from '../errors';
 import axios, { AxiosRequestConfig, AxiosResponse } from 'axios';
 
 import { extractBinary, restoreBinary, toBlob } from '../utils/binaryCodec';
@@ -27,13 +28,17 @@ export class AxoisChannel implements QrpcClientTransport {
             }
             form.append('rpc-json', JSON.stringify(payload));
 
-            const res = await axios.post(this.remotePath, form, this.axiosOptions);
+            const res = await axios.post(this.remotePath, form, {
+                validateStatus: () => true,
+                ...this.axiosOptions,
+            });
             return this.parseResponse(res);
         }
 
         const res = await axios.post(this.remotePath, payload, {
             headers: { 'mjRPCClient': req.mjRPCClient },
             withCredentials: true,
+            validateStatus: () => true,
             ...this.axiosOptions,
         });
         return this.parseResponse(res);
@@ -42,9 +47,27 @@ export class AxoisChannel implements QrpcClientTransport {
     private parseResponse(res: AxiosResponse): rpcResponse {
         const contentType = String(res.headers?.['content-type'] ?? '');
         if (contentType.includes('multipart/form-data')) {
-            throw new Error('AxoisChannel cannot decode multipart response bodies. Use FetchChannel to receive binary return values.');
+            throw new QrpcError({
+                code: QrpcErrorCode.INVALID_RESPONSE,
+                message: 'AxoisChannel cannot decode multipart response bodies. Use FetchChannel to receive binary return values.',
+                origin: 'transport',
+            });
         }
-        return restoreBinary(res.data, []) as rpcResponse;
+
+        const data = res.data;
+        if (data && typeof data.isErr === 'boolean') {
+            return restoreBinary(data, []) as rpcResponse;
+        }
+
+        if (res.status < 200 || res.status >= 300) {
+            throw new QrpcError({
+                code: QrpcErrorCode.HTTP_ERROR,
+                message: `HTTP ${res.status} ${res.statusText}`,
+                origin: 'transport',
+            });
+        }
+
+        return restoreBinary(data, []) as rpcResponse;
     }
 }
 

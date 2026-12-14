@@ -1,14 +1,23 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.dispatchRequest = exports.rpcErrorResponse = void 0;
+const errors_1 = require("../errors");
 const serializationError_1 = require("../utils/serializationError");
 /** Build an error response shared by all server transports. */
-const rpcErrorResponse = (e, errMsg = 'Error occours when handling request data.') => ({
-    isErr: true,
-    errCode: 1,
-    errMsg,
-    remoteThrowed: (0, serializationError_1.serializationError)(e),
-});
+const rpcErrorResponse = (e, errMsg = 'Error occours when handling request data.') => {
+    if (e instanceof errors_1.QrpcError) {
+        return { isErr: true, error: e.toInfo() };
+    }
+    return {
+        isErr: true,
+        error: {
+            code: errors_1.QrpcErrorCode.INTERNAL_ERROR,
+            message: errMsg,
+            origin: 'remote',
+            data: (0, serializationError_1.serializationError)(e),
+        },
+    };
+};
 exports.rpcErrorResponse = rpcErrorResponse;
 /**
  * Validate and dispatch a request against a {@link qRPCServer}. Shared by the

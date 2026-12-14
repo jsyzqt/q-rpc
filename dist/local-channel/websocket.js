@@ -1,6 +1,7 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.WebSocketChannel = void 0;
+const errors_1 = require("../errors");
 const wsFrame_1 = require("../utils/wsFrame");
 const serializationError_1 = require("../utils/serializationError");
 const WS_OPEN = 1;
@@ -73,11 +74,23 @@ class WebSocketChannel {
         const frame = await (0, wsFrame_1.encodeFrame)(message);
         return new Promise((resolve, reject) => {
             const call = { resolve, reject };
+            if (this.pending.has(req.id)) {
+                reject(new errors_1.QrpcError({
+                    code: errors_1.QrpcErrorCode.DUPLICATE_REQUEST_ID,
+                    message: `Duplicate RPC id '${req.id}'.`,
+                    origin: 'local',
+                }));
+                return;
+            }
             if (this.requestTimeout > 0) {
                 call.timer = setTimeout(() => {
                     if (this.pending.get(req.id) === call) {
                         this.pending.delete(req.id);
-                        reject(new Error(`WebSocket RPC timeout after ${this.requestTimeout}ms.`));
+                        reject(new errors_1.QrpcError({
+                            code: errors_1.QrpcErrorCode.TIMEOUT,
+                            message: `WebSocket RPC timeout after ${this.requestTimeout}ms.`,
+                            origin: 'transport',
+                        }));
                     }
                 }, this.requestTimeout);
             }
@@ -115,7 +128,11 @@ class WebSocketChannel {
         var _a;
         while (this.socket && ((_a = this.socket.bufferedAmount) !== null && _a !== void 0 ? _a : 0) > WS_HIGH_WATER_MARK) {
             if (this.socket.readyState !== WS_OPEN) {
-                throw new Error('WebSocket connection closed.');
+                throw new errors_1.QrpcError({
+                    code: errors_1.QrpcErrorCode.CONNECTION_CLOSED,
+                    message: 'WebSocket connection closed.',
+                    origin: 'transport',
+                });
             }
             await delay(5);
         }
@@ -126,7 +143,11 @@ class WebSocketChannel {
         if (this.socket) {
             this.socket.close(code, reason);
         }
-        this.rejectAll(new Error('WebSocket channel closed.'));
+        this.rejectAll(new errors_1.QrpcError({
+            code: errors_1.QrpcErrorCode.CONNECTION_CLOSED,
+            message: 'WebSocket channel closed.',
+            origin: 'local',
+        }));
     }
     ensureOpen() {
         if (this.socket && this.socket.readyState === WS_OPEN) {
@@ -154,7 +175,11 @@ class WebSocketChannel {
                     await delay(this.reconnectInterval);
                 }
             }
-            throw new Error('WebSocket channel closed.');
+            throw new errors_1.QrpcError({
+                code: errors_1.QrpcErrorCode.CONNECTION_CLOSED,
+                message: 'WebSocket channel closed.',
+                origin: 'transport',
+            });
         }
         finally {
             this.connecting = undefined;
@@ -183,7 +208,11 @@ class WebSocketChannel {
                 (_b = (_a = this.callbacks).onError) === null || _b === void 0 ? void 0 : _b.call(_a, event);
                 if (!settled) {
                     settled = true;
-                    reject(new Error(`WebSocket connection error: ${this.url}`));
+                    reject(new errors_1.QrpcError({
+                        code: errors_1.QrpcErrorCode.CONNECTION_FAILED,
+                        message: `WebSocket connection error: ${this.url}`,
+                        origin: 'transport',
+                    }));
                 }
             };
             socket.onclose = (event) => {
@@ -195,7 +224,11 @@ class WebSocketChannel {
                 (_b = (_a = this.callbacks).onClose) === null || _b === void 0 ? void 0 : _b.call(_a, event);
                 if (!settled) {
                     settled = true;
-                    reject(new Error(`WebSocket connection closed before opening: ${this.url}`));
+                    reject(new errors_1.QrpcError({
+                        code: errors_1.QrpcErrorCode.CONNECTION_CLOSED,
+                        message: `WebSocket connection closed before opening: ${this.url}`,
+                        origin: 'transport',
+                    }));
                     return;
                 }
                 // Ignore close events from sockets that a reconnect already
@@ -248,8 +281,11 @@ class WebSocketChannel {
         if (!this.pushHandler) {
             response = {
                 isErr: true,
-                errCode: 1,
-                errMsg: 'No server-push handler registered on this client.',
+                error: {
+                    code: errors_1.QrpcErrorCode.METHOD_NOT_FOUND,
+                    message: 'No server-push handler registered on this client.',
+                    origin: 'remote',
+                },
             };
         }
         else {
@@ -257,12 +293,20 @@ class WebSocketChannel {
                 response = await this.pushHandler(request);
             }
             catch (e) {
-                response = {
-                    isErr: true,
-                    errCode: 1,
-                    errMsg: 'Error occours in server-push handler.',
-                    remoteThrowed: (0, serializationError_1.serializationError)(e),
-                };
+                if (e instanceof errors_1.QrpcError) {
+                    response = { isErr: true, error: { ...e.toInfo(), origin: 'remote' } };
+                }
+                else {
+                    response = {
+                        isErr: true,
+                        error: {
+                            code: errors_1.QrpcErrorCode.INTERNAL_ERROR,
+                            message: 'Error occours in server-push handler.',
+                            origin: 'remote',
+                            data: (0, serializationError_1.serializationError)(e),
+                        },
+                    };
+                }
             }
         }
         try {
@@ -282,7 +326,11 @@ class WebSocketChannel {
         }
     }
     handleClose() {
-        this.rejectAll(new Error('WebSocket connection closed.'));
+        this.rejectAll(new errors_1.QrpcError({
+            code: errors_1.QrpcErrorCode.CONNECTION_CLOSED,
+            message: 'WebSocket connection closed.',
+            origin: 'transport',
+        }));
         if (this.autoReconnect && !this.closedByUser) {
             this.connecting = this.connectWithRetry().catch(() => undefined);
         }

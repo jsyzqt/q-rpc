@@ -4,6 +4,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.dummyChannel = exports.AxoisChannel = void 0;
+const errors_1 = require("../errors");
 const axios_1 = __importDefault(require("axios"));
 const binaryCodec_1 = require("../utils/binaryCodec");
 /**
@@ -27,12 +28,16 @@ class AxoisChannel {
                 form.append(item.id, (0, binaryCodec_1.toBlob)(item.data), item.id);
             }
             form.append('rpc-json', JSON.stringify(payload));
-            const res = await axios_1.default.post(this.remotePath, form, this.axiosOptions);
+            const res = await axios_1.default.post(this.remotePath, form, {
+                validateStatus: () => true,
+                ...this.axiosOptions,
+            });
             return this.parseResponse(res);
         }
         const res = await axios_1.default.post(this.remotePath, payload, {
             headers: { 'mjRPCClient': req.mjRPCClient },
             withCredentials: true,
+            validateStatus: () => true,
             ...this.axiosOptions,
         });
         return this.parseResponse(res);
@@ -42,9 +47,24 @@ class AxoisChannel {
         var _b;
         const contentType = String((_b = (_a = res.headers) === null || _a === void 0 ? void 0 : _a['content-type']) !== null && _b !== void 0 ? _b : '');
         if (contentType.includes('multipart/form-data')) {
-            throw new Error('AxoisChannel cannot decode multipart response bodies. Use FetchChannel to receive binary return values.');
+            throw new errors_1.QrpcError({
+                code: errors_1.QrpcErrorCode.INVALID_RESPONSE,
+                message: 'AxoisChannel cannot decode multipart response bodies. Use FetchChannel to receive binary return values.',
+                origin: 'transport',
+            });
         }
-        return (0, binaryCodec_1.restoreBinary)(res.data, []);
+        const data = res.data;
+        if (data && typeof data.isErr === 'boolean') {
+            return (0, binaryCodec_1.restoreBinary)(data, []);
+        }
+        if (res.status < 200 || res.status >= 300) {
+            throw new errors_1.QrpcError({
+                code: errors_1.QrpcErrorCode.HTTP_ERROR,
+                message: `HTTP ${res.status} ${res.statusText}`,
+                origin: 'transport',
+            });
+        }
+        return (0, binaryCodec_1.restoreBinary)(data, []);
     }
 }
 exports.AxoisChannel = AxoisChannel;

@@ -9,6 +9,7 @@ import { WebSocketChannel } from '../local-channel/websocket';
 import { HttpServerTransport } from '../remote-channel/httpServer';
 import { QrpcWsServer } from '../remote-channel/wsServer';
 import { dispatchRequest } from '../remote-channel/dispatch';
+import { QrpcErrorCode } from '../errors';
 import { ClientChannel, RemoteChannel } from '../core';
 import { rpcRequest } from '../interfaces';
 
@@ -83,9 +84,9 @@ const main = async () => {
 
     const unknown = await dispatchRequest(registry, makeRequest('add', [1, 2], 'nope'));
     assert.strictEqual(unknown.isErr, true, 'unknown additionID rejected');
-    assert.strictEqual(unknown.errCode, 404, 'unknown additionID => 404');
+    assert.strictEqual(unknown.error?.code, QrpcErrorCode.SERVICE_NOT_FOUND, 'unknown additionID => service not found');
     const directUnknown = await registry.parseMethod(makeRequest('add', [1, 2], 'nope'));
-    assert.strictEqual(directUnknown.errCode, 404, 'unknown additionID => 404');
+    assert.strictEqual(directUnknown.error?.code, QrpcErrorCode.SERVICE_NOT_FOUND, 'unknown additionID => 404 mapping');
 
     const fallbackRegistry = new QrpcServiceRegistry().setDefault(new PingService());
     assert.strictEqual(
@@ -98,7 +99,8 @@ const main = async () => {
     const strict = new qRPCServer<PingService>(new PingService(), { supportedClientVersions: ['2.0'] });
     const oldClient = await dispatchRequest(strict, makeRequest('ping'));
     assert.strictEqual(oldClient.isErr, true, 'old client version rejected');
-    assert.ok(String(oldClient.remoteThrowed).includes('Unsupported client version'), 'version error surfaced');
+    assert.strictEqual(oldClient.error?.code, QrpcErrorCode.UNSUPPORTED_VERSION, 'version error code');
+    assert.ok(String(oldClient.error?.message).includes('Unsupported client version'), 'version error surfaced');
 
     const newClient = await dispatchRequest(strict, { ...makeRequest('ping'), mjRPCClient: '2.0' });
     assert.strictEqual(newClient.remoteReturned, 'pong', 'supported version accepted');

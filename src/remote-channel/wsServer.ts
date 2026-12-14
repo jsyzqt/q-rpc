@@ -1,6 +1,7 @@
 import type { Server as HttpServer, IncomingMessage } from 'http';
 import { WebSocketServer, WebSocket } from 'ws';
 import { QrpcDispatcher, QrpcMessage, QrpcServerTransport, rpcRequest, rpcResponse } from '../interfaces';
+import { QrpcError, QrpcErrorCode } from '../errors';
 import { encodeFrame, decodeFrame, toUint8Array } from '../utils/wsFrame';
 import { getUniqueID } from '../utils/random-id';
 import { dispatchRequest, rpcErrorResponse } from './dispatch';
@@ -60,7 +61,10 @@ class WsConnection implements QrpcConnection {
     constructor(public readonly socket: WebSocket, private readonly pushTimeout: number) { }
 
     public call(method: string, args: any[] = [], additionID: string = 'server'): Promise<rpcResponse> {
-        const id = `srv_${getUniqueID()}`;
+        let id = `srv_${getUniqueID()}`;
+        while (this.pending.has(id)) {
+            id = `srv_${getUniqueID()}`;
+        }
         const request: rpcRequest = {
             mjRPCClient: '0.1b',
             method,
@@ -74,7 +78,11 @@ class WsConnection implements QrpcConnection {
             if (this.pushTimeout > 0) {
                 entry.timer = setTimeout(() => {
                     this.pending.delete(id);
-                    reject(new Error(`Server push timeout after ${this.pushTimeout}ms.`));
+                    reject(new QrpcError({
+                        code: QrpcErrorCode.TIMEOUT,
+                        message: `Server push timeout after ${this.pushTimeout}ms.`,
+                        origin: 'transport',
+                    }));
                 }, this.pushTimeout);
             }
             this.pending.set(id, entry);
@@ -138,7 +146,11 @@ class WsConnection implements QrpcConnection {
 
     private writeFrame(frame: Uint8Array): Promise<void> {
         if (this.socket.readyState !== WebSocket.OPEN) {
-            return Promise.reject(new Error('WebSocket is not open.'));
+            return Promise.reject(new QrpcError({
+                code: QrpcErrorCode.CONNECTION_CLOSED,
+                message: 'WebSocket is not open.',
+                origin: 'transport',
+            }));
         }
         return new Promise<void>((resolve, reject) => {
             this.socket.send(frame, err => err ? reject(err) : resolve());

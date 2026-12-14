@@ -1,9 +1,8 @@
+import type { QrpcErrorInfo } from './errors';
 export interface rpcResponse {
     isErr: boolean;
-    errCode?: number;
-    errMsg?: string;
     remoteReturned?: any;
-    remoteThrowed?: string;
+    error?: QrpcErrorInfo;
 }
 export interface rpcRequest {
     mjRPCClient: string;
@@ -14,8 +13,7 @@ export interface rpcRequest {
 }
 export interface rpcLocal {
     isErr: boolean;
-    errCode?: number;
-    errMsg?: string;
+    error?: QrpcErrorInfo;
 }
 export interface rpcCallback {
     isErr: boolean;

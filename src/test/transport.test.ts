@@ -7,6 +7,7 @@ import { qRPCServer } from '../remote';
 import { WebSocketChannel } from '../local-channel/websocket';
 import { QrpcWsServer } from '../remote-channel/wsServer';
 import { createClientTransport, createServerTransport } from '../transport';
+import { QrpcErrorCode } from '../errors';
 
 class ServerService {
     async ping() {
@@ -81,7 +82,7 @@ const main = async () => {
 
         const forbidden = await wsServer.broadcast('forbiddenMethod', []);
         assert.strictEqual(forbidden[0].isErr, true, 'disallowed push rejected');
-        assert.strictEqual(forbidden[0].errCode, 403, 'disallowed push code');
+        assert.strictEqual(forbidden[0].error?.code, QrpcErrorCode.FORBIDDEN, 'disallowed push code');
 
         await assert.rejects(() => wsServer.call('missing', 'notify', ['x']), /Unknown connection/, 'unknown connection rejects');
 

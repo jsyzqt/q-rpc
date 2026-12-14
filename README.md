@@ -211,11 +211,40 @@ await connection.call('notify', ['direct']);
 `createContext` returned). Push is not available on the HTTP transport; calling
 `expose` on it throws, and `supportsServerPush` is `false`.
 
-## Error handling
+## Errors
 
-Uncaught errors thrown by a remote method are serialized and rethrown on the
-client, preserving `message` (plus `remoteErrorCode` / `remoteErrorMassage` when
-available).
+Remote, transport and protocol failures are surfaced as `QrpcError` with `code`,
+`origin` (`local` / `remote` / `transport` / `protocol`), `requestId` and an
+optional `data` payload.
+
+```ts
+import { QrpcError, QrpcErrorCode } from '@jsyzqt/q-rpc/client';
+
+try {
+    await rpc.readPH();
+} catch (e) {
+    if (e instanceof QrpcError) {
+        console.log(e.code, e.origin, e.requestId, e.message);
+        if (e.code === QrpcErrorCode.TIMEOUT) {
+            // the operation may still be running on the server
+        }
+    }
+}
+```
+
+`QrpcErrorCode` ranges:
+
+| range | meaning |
+| --- | --- |
+| 1xxx | protocol / request / method |
+| 2xxx | authentication / authorization |
+| 3xxx | connection / timeout / availability |
+| 4xxx | codec / framing / payload |
+| 5xxx+ | business / internal |
+
+The HTTP transport maps codes to HTTP status codes (for example 404 for a
+missing method/service, 401/403 for auth, 504 for timeout) while still returning
+the structured error body, so clients keep the full error details.
 
 ## Notes
 

@@ -5,6 +5,7 @@ import { QrpcClientFactory } from '../local';
 import { qRPCServer } from '../remote';
 import { FetchChannel } from '../local-channel/fetch';
 import { QrpcParser } from '../remote-channel/qrpcParser';
+import { QrpcError, QrpcErrorCode } from '../errors';
 
 class TestService {
     async echoNumber(n: number) {
@@ -110,7 +111,8 @@ const main = async () => {
         } catch (e: any) {
             unknownThrew = true;
             assert.ok(String(e.message).includes('No specified Method'), 'unknown method message populated');
-            assert.strictEqual(e.remoteErrorCode, 0, 'error code 0 preserved');
+            assert.ok(e instanceof QrpcError, 'unknown method throws QrpcError');
+            assert.strictEqual(e.code, QrpcErrorCode.METHOD_NOT_FOUND, 'method not found code');
         }
         assert.ok(unknownThrew, 'unknown method should throw');
 

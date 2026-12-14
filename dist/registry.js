@@ -2,6 +2,7 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.QrpcServiceRegistry = void 0;
 const remote_1 = require("./remote");
+const errors_1 = require("./errors");
 const toDispatcher = (service, options) => {
     if (service && typeof service.parseMethod === 'function' && typeof service.checkRequestType === 'function') {
         return service;
@@ -45,8 +46,11 @@ class QrpcServiceRegistry {
         if (!dispatcher) {
             return Promise.resolve({
                 isErr: true,
-                errCode: 404,
-                errMsg: `No service registered for additionID '${reqData.additionID}'.`,
+                error: {
+                    code: errors_1.QrpcErrorCode.SERVICE_NOT_FOUND,
+                    message: `No service registered for additionID '${reqData.additionID}'.`,
+                    origin: 'remote',
+                },
             });
         }
         return dispatcher.parseMethod(reqData, ...args);

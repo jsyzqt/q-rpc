@@ -6,6 +6,7 @@ import { QrpcClientFactory } from '../local';
 import { qRPCServer } from '../remote';
 import { WebSocketChannel } from '../local-channel/websocket';
 import { QrpcWsServer } from '../remote-channel/wsServer';
+import { QrpcError, QrpcErrorCode } from '../errors';
 
 class TestService {
     async echoNumber(n: number) {
@@ -77,6 +78,22 @@ const main = async () => {
     try {
         assert.strictEqual(await rpc.echoNumber(7), 7, 'plain number');
         assert.strictEqual(await rpc.concat('a', 'b'), 'ab', 'plain strings');
+
+        // Duplicate ids are rejected before touching the pending map.
+        const dupRequest = {
+            mjRPCClient: '0.1b',
+            method: 'echoNumber',
+            args: [1],
+            additionID: 'test',
+            id: 'duplicate-id-test',
+        };
+        const firstDuplicate = channel.send(dupRequest);
+        await assert.rejects(
+            () => channel.send(dupRequest),
+            (e: any) => e instanceof QrpcError && e.code === QrpcErrorCode.DUPLICATE_REQUEST_ID,
+            'duplicate request id rejected',
+        );
+        await firstDuplicate;
 
         assert.deepStrictEqual(await toBytes(await rpc.echoBinary(Buffer.from([1, 2, 3]))), [1, 2, 3], 'binary in -> out');
         assert.deepStrictEqual(await toBytes(await rpc.makeBinary()), [1, 2, 3, 4], 'binary out only');

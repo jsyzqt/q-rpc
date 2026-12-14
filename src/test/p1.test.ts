@@ -5,6 +5,8 @@ import { FetchChannel } from '../local-channel/fetch';
 import { encodeFrame, decodeFrame } from '../utils/wsFrame';
 import { serializationError } from '../utils/serializationError';
 import { restoreBinary } from '../utils/binaryCodec';
+import { getUniqueID } from '../utils/random-id';
+import { httpStatusForError, QrpcError, QrpcErrorCode } from '../errors';
 import { rpcRequest } from '../interfaces';
 
 const makeRequest = (method: string, args: any[] = [], id = 'id'): rpcRequest => ({
@@ -98,6 +100,32 @@ const main = async () => {
     assert.strictEqual(({} as any).hacked, undefined, 'global prototype untouched');
     assert.strictEqual(Object.getPrototypeOf(polluted), Object.prototype, 'clone keeps Object.prototype');
     assert.deepStrictEqual(polluted['__proto__'], { hacked: true }, 'key preserved as own property');
+
+    // 6. Id generator: time + counter + instance, unique per process.
+    const ids = new Set<string>();
+    for (let i = 0; i < 5000; i++) {
+        ids.add(getUniqueID());
+    }
+    assert.strictEqual(ids.size, 5000, 'ids are unique');
+    const idParts = getUniqueID().split('-');
+    assert.strictEqual(idParts.length, 3, 'id has timestamp-counter-instance segments');
+    assert.ok(idParts[0].length > 0 && idParts[1].length > 0 && idParts[2].length > 0, 'id segments non-empty');
+
+    // 7. Error model: QrpcError info and HTTP status mapping.
+    const info = new QrpcError({ code: QrpcErrorCode.METHOD_NOT_FOUND, message: 'missing', origin: 'remote' }, 'req-1');
+    assert.strictEqual(info.name, 'QrpcError');
+    assert.strictEqual(info.code, QrpcErrorCode.METHOD_NOT_FOUND);
+    assert.strictEqual(info.origin, 'remote');
+    assert.strictEqual(info.requestId, 'req-1');
+    assert.deepStrictEqual(info.toInfo(), { code: QrpcErrorCode.METHOD_NOT_FOUND, message: 'missing', origin: 'remote', data: undefined });
+    assert.strictEqual(httpStatusForError(QrpcErrorCode.METHOD_NOT_FOUND), 404);
+    assert.strictEqual(httpStatusForError(QrpcErrorCode.SERVICE_NOT_FOUND), 404);
+    assert.strictEqual(httpStatusForError(QrpcErrorCode.UNSUPPORTED_VERSION), 400);
+    assert.strictEqual(httpStatusForError(QrpcErrorCode.UNAUTHORIZED), 401);
+    assert.strictEqual(httpStatusForError(QrpcErrorCode.FORBIDDEN), 403);
+    assert.strictEqual(httpStatusForError(QrpcErrorCode.TIMEOUT), 504);
+    assert.strictEqual(httpStatusForError(QrpcErrorCode.CONNECTION_FAILED), 503);
+    assert.strictEqual(httpStatusForError(QrpcErrorCode.INTERNAL_ERROR), 500);
 
     console.log('all p1 regression tests passed');
 };

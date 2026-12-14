@@ -2,6 +2,7 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.QrpcWsServer = void 0;
 const ws_1 = require("ws");
+const errors_1 = require("../errors");
 const wsFrame_1 = require("../utils/wsFrame");
 const random_id_1 = require("../utils/random-id");
 const dispatch_1 = require("./dispatch");
@@ -16,7 +17,10 @@ class WsConnection {
         this.sendChain = Promise.resolve();
     }
     call(method, args = [], additionID = 'server') {
-        const id = `srv_${(0, random_id_1.getUniqueID)()}`;
+        let id = `srv_${(0, random_id_1.getUniqueID)()}`;
+        while (this.pending.has(id)) {
+            id = `srv_${(0, random_id_1.getUniqueID)()}`;
+        }
         const request = {
             mjRPCClient: '0.1b',
             method,
@@ -29,7 +33,11 @@ class WsConnection {
             if (this.pushTimeout > 0) {
                 entry.timer = setTimeout(() => {
                     this.pending.delete(id);
-                    reject(new Error(`Server push timeout after ${this.pushTimeout}ms.`));
+                    reject(new errors_1.QrpcError({
+                        code: errors_1.QrpcErrorCode.TIMEOUT,
+                        message: `Server push timeout after ${this.pushTimeout}ms.`,
+                        origin: 'transport',
+                    }));
                 }, this.pushTimeout);
             }
             this.pending.set(id, entry);
@@ -79,7 +87,11 @@ class WsConnection {
     }
     writeFrame(frame) {
         if (this.socket.readyState !== ws_1.WebSocket.OPEN) {
-            return Promise.reject(new Error('WebSocket is not open.'));
+            return Promise.reject(new errors_1.QrpcError({
+                code: errors_1.QrpcErrorCode.CONNECTION_CLOSED,
+                message: 'WebSocket is not open.',
+                origin: 'transport',
+            }));
         }
         return new Promise((resolve, reject) => {
             this.socket.send(frame, err => err ? reject(err) : resolve());

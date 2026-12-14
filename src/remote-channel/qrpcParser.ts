@@ -4,6 +4,8 @@ import asyncHandler from 'express-async-handler';
 import multer from 'multer';
 import { extractBinary, restoreBinary, toBlob, QrpcBinaryItem } from '../utils/binaryCodec';
 import { QrpcDispatcher, rpcRequest, rpcResponse } from '../interfaces';
+import { httpStatusForError, QrpcError, QrpcErrorCode } from '../errors';
+import { serializationError } from '../utils/serializationError';
 import { dispatchRequest, rpcErrorResponse } from './dispatch';
 
 // Structural middleware/option types so emitted declarations do not depend on
@@ -75,10 +77,11 @@ const isMultipartRequest = (req: any): boolean => {
  * otherwise it is sent as plain JSON.
  */
 const respond = async (res: any, rpcRes: rpcResponse): Promise<void> => {
-    if (rpcRes.isErr && !res.headersSent) {
-        // Keep the HTTP 200 convention for RPC-level errors, but expose a header
-        // so gateways/monitoring can detect them.
-        res.setHeader('X-Qrpc-Error', String(rpcRes.errCode ?? 1));
+    if (rpcRes.isErr && rpcRes.error && !res.headersSent) {
+        // RPC-level errors map to an HTTP status by code (already serialized in
+        // the response body, so clients can still read the structured error).
+        res.status(httpStatusForError(rpcRes.error.code));
+        res.setHeader('X-Qrpc-Error', String(rpcRes.error.code));
     }
 
     const { payload, binaries } = extractBinary(rpcRes);
@@ -144,7 +147,12 @@ export class QrpcParser {
                 try {
                     rpcReq = decodeRequest(req);
                 } catch (e) {
-                    await respond(res, rpcErrorResponse(e, 'Error occours when checking input request data.'));
+                    await respond(res, rpcErrorResponse(new QrpcError({
+                        code: QrpcErrorCode.SERIALIZATION_ERROR,
+                        message: 'Error occours when checking input request data.',
+                        origin: 'protocol',
+                        data: serializationError(e),
+                    })));
                     return;
                 }
                 await runMethods(qrpcServer, req, res, rpcReq);
@@ -160,7 +168,12 @@ export class QrpcParser {
                 try {
                     rpcReq = decodeRequest(req);
                 } catch (e) {
-                    await respond(res, rpcErrorResponse(e, 'Error occours when checking input request data.'));
+                    await respond(res, rpcErrorResponse(new QrpcError({
+                        code: QrpcErrorCode.SERIALIZATION_ERROR,
+                        message: 'Error occours when checking input request data.',
+                        origin: 'protocol',
+                        data: serializationError(e),
+                    })));
                     return;
                 }
                 await runMethods(qrpcServer, req, res, rpcReq);
@@ -176,7 +189,12 @@ export class QrpcParser {
                 try {
                     rpcReq = decodeRequest(req);
                 } catch (e) {
-                    await respond(res, rpcErrorResponse(e, 'Error occours when checking input request data.'));
+                    await respond(res, rpcErrorResponse(new QrpcError({
+                        code: QrpcErrorCode.SERIALIZATION_ERROR,
+                        message: 'Error occours when checking input request data.',
+                        origin: 'protocol',
+                        data: serializationError(e),
+                    })));
                     return;
                 }
                 await runMethods(qrpcServer, req, res, rpcReq);

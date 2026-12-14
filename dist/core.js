@@ -40,6 +40,7 @@ exports.Server = exports.clientFactory = exports.createServerTransport = exports
 __exportStar(require("./local"), exports);
 __exportStar(require("./remote"), exports);
 __exportStar(require("./interfaces"), exports);
+__exportStar(require("./errors"), exports);
 var registry_1 = require("./registry");
 Object.defineProperty(exports, "QrpcServiceRegistry", { enumerable: true, get: function () { return registry_1.QrpcServiceRegistry; } });
 exports.ClientChannel = __importStar(require("./local-channel"));

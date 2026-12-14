@@ -1,6 +1,7 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.FetchChannel = void 0;
+const errors_1 = require("../errors");
 const binaryCodec_1 = require("../utils/binaryCodec");
 /**
  * Transport channel built on the WHATWG Fetch API. Works in modern browsers and
@@ -25,7 +26,8 @@ class FetchChannel {
     }
     async send(req) {
         var _a;
-        const fetchImpl = (_a = this.fetchImpl) !== null && _a !== void 0 ? _a : (typeof fetch !== 'undefined' ? fetch : undefined);
+        var _b, _c;
+        const fetchImpl = (_b = this.fetchImpl) !== null && _b !== void 0 ? _b : (typeof fetch !== 'undefined' ? fetch : undefined);
         if (!fetchImpl) {
             throw new Error('FetchChannel requires a global fetch implementation (Node 18+ or a modern browser), or one passed via options.fetch.');
         }
@@ -81,9 +83,27 @@ class FetchChannel {
         }
         catch (e) {
             if (timedOut) {
-                throw new Error(`Fetch RPC timeout after ${this.timeout}ms.`);
+                throw new errors_1.QrpcError({
+                    code: errors_1.QrpcErrorCode.TIMEOUT,
+                    message: `Fetch RPC timeout after ${this.timeout}ms.`,
+                    origin: 'transport',
+                });
             }
-            throw e;
+            if ((_a = this.signal) === null || _a === void 0 ? void 0 : _a.aborted) {
+                throw new errors_1.QrpcError({
+                    code: errors_1.QrpcErrorCode.CONNECTION_CLOSED,
+                    message: 'Fetch request aborted.',
+                    origin: 'transport',
+                });
+            }
+            if (e instanceof errors_1.QrpcError) {
+                throw e;
+            }
+            throw new errors_1.QrpcError({
+                code: errors_1.QrpcErrorCode.CONNECTION_FAILED,
+                message: (_c = e === null || e === void 0 ? void 0 : e.message) !== null && _c !== void 0 ? _c : String(e),
+                origin: 'transport',
+            });
         }
         finally {
             if (timer) {
@@ -95,17 +115,8 @@ class FetchChannel {
         }
     }
     async parseResponse(res) {
-        if (!res.ok) {
-            let detail = '';
-            try {
-                detail = (await res.text()).slice(0, 200);
-            }
-            catch (e) {
-                // ignore body read errors
-            }
-            throw new Error(`HTTP ${res.status} ${res.statusText}${detail ? `: ${detail}` : ''}`.trim());
-        }
-        const contentType = res.headers.get('content-type') || '';
+        var _a, _b;
+        const contentType = ((_b = (_a = res.headers) === null || _a === void 0 ? void 0 : _a.get) === null || _b === void 0 ? void 0 : _b.call(_a, 'content-type')) || '';
         if (contentType.includes('multipart/form-data')) {
             const form = await res.formData();
             const jsonText = form.get('rpc-json');
@@ -119,7 +130,36 @@ class FetchChannel {
             });
             return (0, binaryCodec_1.restoreBinary)(payload, binaries);
         }
-        return (0, binaryCodec_1.restoreBinary)(await res.json(), []);
+        let raw = '';
+        try {
+            raw = await res.text();
+        }
+        catch (e) {
+            raw = '';
+        }
+        let payload;
+        if (raw) {
+            try {
+                payload = JSON.parse(raw);
+            }
+            catch (e) {
+                payload = undefined;
+            }
+        }
+        // RPC errors are returned with an HTTP error status but still carry a
+        // structured body; parse it before treating the response as a failure.
+        if (payload && typeof payload.isErr === 'boolean') {
+            return (0, binaryCodec_1.restoreBinary)(payload, []);
+        }
+        if (!res.ok) {
+            const detail = raw ? `: ${raw.slice(0, 200)}` : '';
+            throw new errors_1.QrpcError({
+                code: errors_1.QrpcErrorCode.HTTP_ERROR,
+                message: `HTTP ${res.status} ${res.statusText}${detail}`.trim(),
+                origin: 'transport',
+            });
+        }
+        return (0, binaryCodec_1.restoreBinary)(payload, []);
     }
 }
 exports.FetchChannel = FetchChannel;

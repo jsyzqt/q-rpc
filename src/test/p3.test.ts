@@ -3,6 +3,7 @@ import assert from 'assert';
 import { extractBinary, restoreBinary } from '../utils/binaryCodec';
 import { checkVariableType, VariableCheckUnitType } from '../utils/typeCheck';
 import { dispatchRequest } from '../remote-channel/dispatch';
+import { QrpcErrorCode } from '../errors';
 import { qRPCServer } from '../remote';
 import { rpcRequest } from '../interfaces';
 
@@ -67,11 +68,12 @@ const main = async () => {
 
     const thrown = await dispatchRequest(server, makeRequest('boom'));
     assert.strictEqual(thrown.isErr, true, 'dispatch catches thrown error');
-    assert.strictEqual(typeof thrown.remoteThrowed, 'string', 'error serialized');
+    assert.strictEqual(thrown.error?.code, QrpcErrorCode.INTERNAL_ERROR, 'thrown error code');
+    assert.strictEqual(typeof thrown.error?.data, 'string', 'error serialized');
 
     const invalid = await dispatchRequest(server, { method: 'add', args: [1, 2] } as any);
     assert.strictEqual(invalid.isErr, true, 'invalid request rejected');
-    assert.strictEqual(typeof invalid.remoteThrowed, 'string', 'validation error serialized');
+    assert.strictEqual(invalid.error?.code, QrpcErrorCode.INVALID_REQUEST, 'validation error code');
 
     console.log('all p3 optimization tests passed');
 };

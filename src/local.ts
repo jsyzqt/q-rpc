@@ -1,6 +1,7 @@
 import { rpcCallback, rpcRequest, rpcResponse, QrpcChannel, QrpcClientTransport } from './interfaces';
 
 import { qRPCServer } from './remote';
+import { QrpcError, QrpcErrorCode } from './errors';
 import { getUniqueID } from './utils/random-id';
 import { serializationError } from './utils/serializationError';
 
@@ -26,12 +27,19 @@ export class Qrpclient {
         try {
             data = await this.rpcChannel.send(reqData);
         } catch (e) {
+            const error = e instanceof QrpcError
+                ? e.toInfo()
+                : {
+                    code: QrpcErrorCode.INTERNAL_ERROR,
+                    message: (e as any)?.message ?? String(e),
+                    origin: 'transport' as const,
+                    data: serializationError(e),
+                };
             return {
                 isErr: true,
                 local: {
                     isErr: true,
-                    errCode: 0,
-                    errMsg: serializationError(e),
+                    error,
                 },
                 request: reqData,
             };
@@ -49,8 +57,11 @@ export class Qrpclient {
         if (data == undefined || typeof data.isErr !== 'boolean') {
             result.isErr = true;
             result.local.isErr = true;
-            result.local.errCode = 1;
-            result.local.errMsg = 'RPC return data format error.';
+            result.local.error = {
+                code: QrpcErrorCode.INVALID_RESPONSE,
+                message: 'RPC return data format error.',
+                origin: 'transport',
+            };
             return result;
         }
 
@@ -59,7 +70,7 @@ export class Qrpclient {
             result.data = data.remoteReturned;
         } else {
             result.isErr = true;
-            result.data = data.remoteThrowed;
+            result.data = data.error;
         }
 
         return result;
@@ -102,19 +113,28 @@ export class QrpcClientFactory {
             if (allowedMethods && !allowedMethods.has(request.method)) {
                 return {
                     isErr: true,
-                    errCode: 403,
-                    errMsg: `Server push method '${request.method}' is not allowed.`,
+                    error: {
+                        code: QrpcErrorCode.FORBIDDEN,
+                        message: `Server push method '${request.method}' is not allowed.`,
+                        origin: 'remote',
+                    },
                 };
             }
             try {
                 dispatcher.checkRequestType(request);
                 return await dispatcher.parseMethod(request);
             } catch (e) {
+                if (e instanceof QrpcError) {
+                    return { isErr: true, error: { ...e.toInfo(), origin: 'remote' } };
+                }
                 return {
                     isErr: true,
-                    errCode: 1,
-                    errMsg: 'Error occours when handling push call.',
-                    remoteThrowed: serializationError(e),
+                    error: {
+                        code: QrpcErrorCode.INTERNAL_ERROR,
+                        message: 'Error occours when handling push call.',
+                        origin: 'remote',
+                        data: serializationError(e),
+                    },
                 };
             }
         });
@@ -146,73 +166,15 @@ export class QrpcClientFactory {
                     if (!res.isErr) {
                         return res.data;
                     }
-                    else if (res.remote !== undefined && res.remote.isErr) {
-                        const remote = res.remote;
-                        let remoteErr = new Error();
 
-                        if (remote.remoteThrowed) {
-                            let parsed: any;
-                            try {
-                                parsed = JSON.parse(remote.remoteThrowed);
-                            } catch (e) {
-                                parsed = remote.remoteThrowed;
-                            }
-
-                            if (parsed && typeof parsed === 'object') {
-                                remoteErr = Object.assign(new Error(), parsed);
-                                if (!remoteErr.message) {
-                                    remoteErr.message = typeof parsed.message === 'string'
-                                        ? parsed.message
-                                        : String(remote.remoteThrowed);
-                                }
-                                // @ts-ignore
-                                remoteErr.remoteThrowdError = parsed.message ?? remote.remoteThrowed;
-                            } else {
-                                remoteErr = new Error(typeof parsed === 'string' ? parsed : String(parsed));
-                                // @ts-ignore
-                                remoteErr.remoteThrowdError = remoteErr.message;
-                            }
-                        }
-
-                        // Errors without a remote exception object (e.g. an unknown
-                        // method) only carry errMsg; make it the Error message.
-                        if (!remoteErr.message && remote.errMsg) {
-                            remoteErr.message = remote.errMsg;
-                        }
-
-                        if (remote.errMsg) {
-                            // @ts-ignore
-                            remoteErr.remoteErrorMassage = remote.errMsg;
-                        }
-                        // Preserve error code 0 (e.g. unknown method) by checking
-                        // for undefined rather than truthiness.
-                        if (remote.errCode !== undefined) {
-                            // @ts-ignore
-                            remoteErr.remoteErrorCode = remote.errCode;
-                        }
-
-                        throw remoteErr;
-                    }
-                    else {
-                        if (res.local.errMsg) {
-                            let errorData: any;
-                            if (typeof res.local.errMsg === 'string') {
-                                try {
-                                    errorData = JSON.parse(res.local.errMsg);
-                                } catch (e) {
-                                    errorData = { errorMsg: res.local.errMsg };
-                                }
-                            } else {
-                                errorData = res.local.errMsg;
-                            }
-                            if (typeof errorData === 'string') {
-                                errorData = { errorMsg: errorData };
-                            }
-                            throw Object.assign(new Error(), errorData)
-                        } else {
-                            throw new Error('unexpect error.')
-                        }
-                    }
+                    const info = res.remote?.error
+                        ?? res.local.error
+                        ?? {
+                            code: QrpcErrorCode.INTERNAL_ERROR,
+                            message: 'unexpect error.',
+                            origin: 'local' as const,
+                        };
+                    throw new QrpcError(info, res.request.id);
                 };
 
                 methodCache.set(props, method);

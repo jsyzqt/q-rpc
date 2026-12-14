@@ -1,6 +1,7 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.qRPCServer = exports.getRpcContext = void 0;
+const errors_1 = require("./errors");
 const serializationError_1 = require("./utils/serializationError");
 const typeCheck_1 = require("./utils/typeCheck");
 // Use AsyncLocalStorage where available (Node) so the per-call context is not
@@ -121,10 +122,24 @@ class qRPCServer {
         return this.registerService;
     }
     checkRequestType(reqData) {
+        var _a;
         if (this.supportedClientVersions && reqData && !this.supportedClientVersions.includes(reqData.mjRPCClient)) {
-            throw new Error(`Unsupported client version '${reqData.mjRPCClient}'. Supported: ${this.supportedClientVersions.join(', ')}.`);
+            throw new errors_1.QrpcError({
+                code: errors_1.QrpcErrorCode.UNSUPPORTED_VERSION,
+                message: `Unsupported client version '${reqData.mjRPCClient}'. Supported: ${this.supportedClientVersions.join(', ')}.`,
+                origin: 'protocol',
+            });
         }
-        return (0, typeCheck_1.checkVariableType)(reqData, this.checkTypeList);
+        try {
+            return (0, typeCheck_1.checkVariableType)(reqData, this.checkTypeList);
+        }
+        catch (e) {
+            throw new errors_1.QrpcError({
+                code: errors_1.QrpcErrorCode.INVALID_REQUEST,
+                message: (_a = e === null || e === void 0 ? void 0 : e.message) !== null && _a !== void 0 ? _a : 'Invalid request.',
+                origin: 'protocol',
+            });
+        }
     }
     // private checkRequestType(reqData: rpcRequest) {
     //     let checkIndex: VariableCheckListType[] = [
@@ -186,6 +201,7 @@ class qRPCServer {
     //     return true;
     // }
     async parseMethod(reqData, ...args) {
+        var _a;
         // try {
         //     this.checkVariableType(reqData);
         // console.log('=============')
@@ -207,25 +223,28 @@ class qRPCServer {
                     };
                 }
                 catch (e) {
-                    // let serializedError: string|undefined;
-                    // if (isError(e)) {
-                    //     serializedError = JSON.stringify(e, Object.getOwnPropertyNames(e));
-                    // } else if (typeof e === 'string') {
-                    //     serializedError = e;
-                    // }
+                    if (e instanceof errors_1.QrpcError) {
+                        return { isErr: true, error: { ...e.toInfo(), origin: 'remote' } };
+                    }
                     return {
                         isErr: true,
-                        errCode: 1,
-                        errMsg: 'Function throw an error.',
-                        remoteThrowed: (0, serializationError_1.serializationError)(e)
+                        error: {
+                            code: errors_1.QrpcErrorCode.INTERNAL_ERROR,
+                            message: (_a = e === null || e === void 0 ? void 0 : e.message) !== null && _a !== void 0 ? _a : 'Function throw an error.',
+                            origin: 'remote',
+                            data: (0, serializationError_1.serializationError)(e),
+                        },
                     };
                 }
             }
         }
         return {
             isErr: true,
-            errCode: 0,
-            errMsg: 'No specified Method.'
+            error: {
+                code: errors_1.QrpcErrorCode.METHOD_NOT_FOUND,
+                message: 'No specified Method.',
+                origin: 'remote',
+            },
         };
         // } catch (e) {
         // return {

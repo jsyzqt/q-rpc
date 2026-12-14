@@ -2,6 +2,9 @@
 export { qRPCServer, qRPCServer as Server, getRpcContext } from './remote';
 export type { QRPCServerOptions } from './remote';
 
+export { QrpcError, QrpcErrorCode, httpStatusForError } from './errors';
+export type { QrpcErrorInfo, QrpcErrorOptions, QrpcErrorOrigin } from './errors';
+
 export { QrpcServiceRegistry } from './registry';
 
 export { dispatchRequest, rpcErrorResponse } from './remote-channel/dispatch';
