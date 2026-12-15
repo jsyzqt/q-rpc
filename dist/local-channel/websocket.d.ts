@@ -1,4 +1,4 @@
-import { QrpcClientTransport, QrpcPushHandler, QrpcSendOptions, rpcRequest, rpcResponse } from '../interfaces';
+import { QrpcClientTransport, QrpcNotifyHandler, QrpcPushHandler, QrpcSendOptions, rpcRequest, rpcResponse } from '../interfaces';
 import { QrpcErrorInfo } from '../errors';
 import { WsBinaryType } from '../utils/wsFrame';
 import { QrpcCancelAckMessageV2, QrpcCallMeta } from '../wsProtocol';
@@ -78,6 +78,7 @@ export declare class WebSocketChannel implements QrpcClientTransport {
     private closedByUser;
     private reconnectAttempts;
     private pushHandler?;
+    private notifyHandler?;
     private streamHandler?;
     private heartbeatTimer?;
     private heartbeatTimeoutTimer?;
@@ -99,6 +100,8 @@ export declare class WebSocketChannel implements QrpcClientTransport {
     setAutoReconnect(enabled: boolean): void;
     getAutoReconnect(): boolean;
     onCall(handler: QrpcPushHandler): void;
+    /** Register a handler for server-initiated one-way notifications. */
+    onNotify(handler: QrpcNotifyHandler): void;
     /** Register a handler for server-initiated streams. */
     onStream(handler: (stream: QrpcClientStream) => void): void;
     connect(): Promise<void>;
@@ -124,6 +127,7 @@ export declare class WebSocketChannel implements QrpcClientTransport {
     private handleMessage;
     private toRpcResponse;
     private handleIncomingCall;
+    private handleIncomingNotify;
     private handleStreamOpen;
     private handleStreamData;
     private handleStreamEnd;

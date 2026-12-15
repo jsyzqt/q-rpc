@@ -80,6 +80,8 @@ export interface QrpcConnection {
     readonly inflight: Map<string, { controller: AbortController }>;
     readonly alive: boolean;
     call(method: string, args?: any[], additionID?: string): Promise<rpcResponse>;
+    /** Fire-and-forget notification to the client (no result). */
+    notify(method: string, args?: any[], additionID?: string): Promise<void>;
     openStream(meta?: QrpcCallMeta): QrpcStreamWriter;
     close(code?: number, reason?: string): void;
 }
@@ -150,6 +152,16 @@ class WsConnection implements QrpcConnection {
                     reject(e);
                 },
             );
+        });
+    }
+
+    public notify(method: string, args: any[] = [], additionID: string = 'server'): Promise<void> {
+        return this.send({
+            v: QRPC_PROTOCOL_VERSION,
+            type: 'notify',
+            service: additionID,
+            method,
+            args,
         });
     }
 
@@ -399,6 +411,22 @@ export class QrpcWsServer<T> {
             [...this.connections.values()].map(connection => connection.call(method, args, additionID)),
         );
         return results.map(result => result.status === 'fulfilled' ? result.value : rpcErrorResponse(result.reason));
+    }
+
+    /** Send a one-way notification to a single connected client. */
+    public notify(connectionId: string, method: string, args: any[] = [], additionID?: string): Promise<void> {
+        const connection = this.connections.get(connectionId);
+        if (!connection) {
+            return Promise.reject(new Error(`Unknown connection '${connectionId}'.`));
+        }
+        return connection.notify(method, args, additionID);
+    }
+
+    /** Send a one-way notification to every connected client. */
+    public async broadcastNotify(method: string, args: any[] = [], additionID?: string): Promise<void> {
+        await Promise.allSettled(
+            [...this.connections.values()].map(connection => connection.notify(method, args, additionID)),
+        );
     }
 
     public close(callback?: (err?: Error) => void): void {

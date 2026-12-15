@@ -1,4 +1,4 @@
-import { QrpcClientTransport, QrpcPushHandler, QrpcSendOptions, rpcRequest, rpcResponse } from '../interfaces';
+import { QrpcClientTransport, QrpcNotifyHandler, QrpcPushHandler, QrpcSendOptions, rpcRequest, rpcResponse } from '../interfaces';
 import { QrpcError, QrpcErrorCode, QrpcErrorInfo } from '../errors';
 import { encodeFrame, decodeFrame, WsBinaryType } from '../utils/wsFrame';
 import { serializationError } from '../utils/serializationError';
@@ -129,6 +129,7 @@ export class WebSocketChannel implements QrpcClientTransport {
     private closedByUser = false;
     private reconnectAttempts = 0;
     private pushHandler?: QrpcPushHandler;
+    private notifyHandler?: QrpcNotifyHandler;
     private streamHandler?: (stream: QrpcClientStream) => void;
 
     private heartbeatTimer?: ReturnType<typeof setInterval>;
@@ -184,6 +185,11 @@ export class WebSocketChannel implements QrpcClientTransport {
 
     public onCall(handler: QrpcPushHandler): void {
         this.pushHandler = handler;
+    }
+
+    /** Register a handler for server-initiated one-way notifications. */
+    public onNotify(handler: QrpcNotifyHandler): void {
+        this.notifyHandler = handler;
     }
 
     /** Register a handler for server-initiated streams. */
@@ -559,6 +565,17 @@ export class WebSocketChannel implements QrpcClientTransport {
                 void this.handleIncomingCall(message.id, request);
                 return;
             }
+            case 'notify': {
+                const request: rpcRequest = {
+                    mjRPCClient: '2.0',
+                    method: message.method,
+                    args: message.args ?? [],
+                    additionID: message.service ?? 'default',
+                    id: `notify_${getUniqueID()}`,
+                };
+                void this.handleIncomingNotify(request);
+                return;
+            }
             case 'ping': {
                 void this.sendRaw({
                     v: QRPC_PROTOCOL_VERSION,
@@ -675,6 +692,17 @@ export class WebSocketChannel implements QrpcClientTransport {
             await this.sendRaw(result);
         } catch (e) {
             // Socket gone; drop the result.
+        }
+    }
+
+    private async handleIncomingNotify(request: rpcRequest): Promise<void> {
+        if (!this.notifyHandler) {
+            return;
+        }
+        try {
+            await this.notifyHandler(request);
+        } catch (e) {
+            // One-way notification: there is no result to return.
         }
     }
 

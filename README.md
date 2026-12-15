@@ -255,6 +255,19 @@ await connection.call('notify', ['direct']);
 `createContext` returned). Push is not available on the HTTP transport; calling
 `expose` on it throws, and `supportsServerPush` is `false`.
 
+### Server notifications
+
+For one-way data (no result expected), use `notify`:
+
+```ts
+const [connection] = wsTransport.getConnections();
+await connection.notify('onDeviceEvent', [{ type: 'alarm', code: 7 }]);
+await wsTransport.broadcastNotify('onDeviceEvent', [/* args */]);
+```
+
+Client `expose` handles both calls and notifications; notifications do not send a
+result back, and the `methods` allowlist applies to both.
+
 ## Tasks and idempotency
 
 `QrpcTaskRegistry` provides at-least-once execution with idempotent replay. The

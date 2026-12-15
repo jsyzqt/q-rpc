@@ -42,6 +42,19 @@ class V2Service {
 
 const wait = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 
+class ClientEvents {
+    public events: any[] = [];
+    public blocked: any[] = [];
+
+    onEvent(data: any) {
+        this.events.push(data);
+    }
+
+    onBlocked(data: any) {
+        this.blocked.push(data);
+    }
+}
+
 const main = async () => {
     const wss = new WebSocketServer({ noServer: true });
     const httpServer = http.createServer();
@@ -69,7 +82,10 @@ const main = async () => {
         heartbeatInterval: 50,
         heartbeatTimeout: 200,
     });
-    const rpc: any = new QrpcClientFactory(channel, 'test').load();
+    const clientFactory = new QrpcClientFactory(channel, 'test');
+    const clientEvents = new ClientEvents();
+    clientFactory.expose(clientEvents, { methods: ['onEvent'] });
+    const rpc: any = clientFactory.load();
 
     try {
         // Heartbeat ping/pong keeps the connection alive.
@@ -81,6 +97,21 @@ const main = async () => {
         await channel.notify('notifyOnly', ['hello'], 'test');
         await wait(50);
         assert.deepStrictEqual(service.notified, ['hello'], 'notify delivered');
+
+        // Server -> client one-way notifications.
+        const [notifyConnection] = wsServer.getConnections();
+        assert.ok(notifyConnection, 'connection available for server notify');
+        await notifyConnection.notify('onEvent', ['server-notify']);
+        await wait(50);
+        assert.deepStrictEqual(clientEvents.events, ['server-notify'], 'server notify delivered');
+
+        await wsServer.broadcastNotify('onEvent', ['broadcast-notify']);
+        await wait(50);
+        assert.deepStrictEqual(clientEvents.events, ['server-notify', 'broadcast-notify'], 'broadcast notify delivered');
+
+        await notifyConnection.notify('onBlocked', ['should-not-run']);
+        await wait(50);
+        assert.deepStrictEqual(clientEvents.blocked, [], 'notify allowlist enforced');
 
         // Cooperative cancellation.
         const slowPromise = channel.send({

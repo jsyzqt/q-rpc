@@ -65,6 +65,15 @@ class WsConnection {
             });
         });
     }
+    notify(method, args = [], additionID = 'server') {
+        return this.send({
+            v: wsProtocol_1.QRPC_PROTOCOL_VERSION,
+            type: 'notify',
+            service: additionID,
+            method,
+            args,
+        });
+    }
     openStream(meta) {
         const id = `stream_${(0, random_id_1.getUniqueID)()}`;
         let seq = 0;
@@ -274,6 +283,18 @@ class QrpcWsServer {
     async broadcast(method, args = [], additionID) {
         const results = await Promise.allSettled([...this.connections.values()].map(connection => connection.call(method, args, additionID)));
         return results.map(result => result.status === 'fulfilled' ? result.value : (0, dispatch_1.rpcErrorResponse)(result.reason));
+    }
+    /** Send a one-way notification to a single connected client. */
+    notify(connectionId, method, args = [], additionID) {
+        const connection = this.connections.get(connectionId);
+        if (!connection) {
+            return Promise.reject(new Error(`Unknown connection '${connectionId}'.`));
+        }
+        return connection.notify(method, args, additionID);
+    }
+    /** Send a one-way notification to every connected client. */
+    async broadcastNotify(method, args = [], additionID) {
+        await Promise.allSettled([...this.connections.values()].map(connection => connection.notify(method, args, additionID)));
     }
     close(callback) {
         for (const connection of this.connections.values()) {

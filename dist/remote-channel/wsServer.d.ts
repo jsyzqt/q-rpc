@@ -56,6 +56,8 @@ export interface QrpcConnection {
     }>;
     readonly alive: boolean;
     call(method: string, args?: any[], additionID?: string): Promise<rpcResponse>;
+    /** Fire-and-forget notification to the client (no result). */
+    notify(method: string, args?: any[], additionID?: string): Promise<void>;
     openStream(meta?: QrpcCallMeta): QrpcStreamWriter;
     close(code?: number, reason?: string): void;
 }
@@ -87,6 +89,10 @@ export declare class QrpcWsServer<T> {
     call(connectionId: string, method: string, args?: any[], additionID?: string): Promise<rpcResponse>;
     /** Push a call to every connected client. Rejected pushes become error responses. */
     broadcast(method: string, args?: any[], additionID?: string): Promise<rpcResponse[]>;
+    /** Send a one-way notification to a single connected client. */
+    notify(connectionId: string, method: string, args?: any[], additionID?: string): Promise<void>;
+    /** Send a one-way notification to every connected client. */
+    broadcastNotify(method: string, args?: any[], additionID?: string): Promise<void>;
     close(callback?: (err?: Error) => void): void;
     getStats(): {
         connections: number;

@@ -793,6 +793,18 @@ var QrpcClientFactory = class {
         };
       }
     });
+    if (typeof channel.onNotify === "function") {
+      channel.onNotify(async (request) => {
+        if (allowedMethods && !allowedMethods.has(request.method)) {
+          return;
+        }
+        try {
+          dispatcher.checkRequestType(request);
+          await dispatcher.parseMethod(request);
+        } catch (e) {
+        }
+      });
+    }
   }
   /**
    * Strongly typed variant of {@link load}: methods are mapped to async
@@ -1601,6 +1613,10 @@ var WebSocketChannel = class {
   onCall(handler) {
     this.pushHandler = handler;
   }
+  /** Register a handler for server-initiated one-way notifications. */
+  onNotify(handler) {
+    this.notifyHandler = handler;
+  }
   /** Register a handler for server-initiated streams. */
   onStream(handler) {
     this.streamHandler = handler;
@@ -1940,6 +1956,17 @@ var WebSocketChannel = class {
         void this.handleIncomingCall(message.id, request);
         return;
       }
+      case "notify": {
+        const request = {
+          mjRPCClient: "2.0",
+          method: message.method,
+          args: message.args ?? [],
+          additionID: message.service ?? "default",
+          id: `notify_${getUniqueID()}`
+        };
+        void this.handleIncomingNotify(request);
+        return;
+      }
       case "ping": {
         void this.sendRaw({
           v: QRPC_PROTOCOL_VERSION,
@@ -2046,6 +2073,15 @@ var WebSocketChannel = class {
     }
     try {
       await this.sendRaw(result);
+    } catch (e) {
+    }
+  }
+  async handleIncomingNotify(request) {
+    if (!this.notifyHandler) {
+      return;
+    }
+    try {
+      await this.notifyHandler(request);
     } catch (e) {
     }
   }

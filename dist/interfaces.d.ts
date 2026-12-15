@@ -80,6 +80,8 @@ export interface QrpcResultMessage {
 }
 export type QrpcMessage = QrpcCallMessage | QrpcResultMessage;
 export type QrpcPushHandler = (request: rpcRequest) => Promise<rpcResponse>;
+/** Fire-and-forget handler for server-initiated notifications. */
+export type QrpcNotifyHandler = (request: rpcRequest) => void | Promise<void>;
 /**
  * Client side transport. `QrpcChannel` is the minimal contract; the extra members
  * expose lifecycle and server-push capabilities. HTTP transports simply omit the
@@ -92,6 +94,8 @@ export interface QrpcClientTransport extends QrpcChannel {
     close?(): void;
     /** Register the handler invoked when the server pushes a call to this client. */
     onCall?(handler: QrpcPushHandler): void;
+    /** Register the handler invoked when the server sends a one-way notification. */
+    onNotify?(handler: QrpcNotifyHandler): void;
 }
 /**
  * Server side transport. HTTP returns middleware to mount on an Express app;

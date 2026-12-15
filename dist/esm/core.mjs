@@ -844,6 +844,18 @@ var QrpcClientFactory = class {
         };
       }
     });
+    if (typeof channel.onNotify === "function") {
+      channel.onNotify(async (request) => {
+        if (allowedMethods && !allowedMethods.has(request.method)) {
+          return;
+        }
+        try {
+          dispatcher.checkRequestType(request);
+          await dispatcher.parseMethod(request);
+        } catch (e) {
+        }
+      });
+    }
   }
   /**
    * Strongly typed variant of {@link load}: methods are mapped to async
@@ -1839,6 +1851,10 @@ var WebSocketChannel = class {
   onCall(handler) {
     this.pushHandler = handler;
   }
+  /** Register a handler for server-initiated one-way notifications. */
+  onNotify(handler) {
+    this.notifyHandler = handler;
+  }
   /** Register a handler for server-initiated streams. */
   onStream(handler) {
     this.streamHandler = handler;
@@ -2178,6 +2194,17 @@ var WebSocketChannel = class {
         void this.handleIncomingCall(message.id, request);
         return;
       }
+      case "notify": {
+        const request = {
+          mjRPCClient: "2.0",
+          method: message.method,
+          args: message.args ?? [],
+          additionID: message.service ?? "default",
+          id: `notify_${getUniqueID()}`
+        };
+        void this.handleIncomingNotify(request);
+        return;
+      }
       case "ping": {
         void this.sendRaw({
           v: QRPC_PROTOCOL_VERSION,
@@ -2284,6 +2311,15 @@ var WebSocketChannel = class {
     }
     try {
       await this.sendRaw(result);
+    } catch (e) {
+    }
+  }
+  async handleIncomingNotify(request) {
+    if (!this.notifyHandler) {
+      return;
+    }
+    try {
+      await this.notifyHandler(request);
     } catch (e) {
     }
   }
@@ -2777,6 +2813,15 @@ var WsConnection = class {
       );
     });
   }
+  notify(method, args = [], additionID = "server") {
+    return this.send({
+      v: QRPC_PROTOCOL_VERSION,
+      type: "notify",
+      service: additionID,
+      method,
+      args
+    });
+  }
   openStream(meta) {
     const id = `stream_${getUniqueID()}`;
     let seq = 0;
@@ -2982,6 +3027,20 @@ var QrpcWsServer = class {
       [...this.connections.values()].map((connection) => connection.call(method, args, additionID))
     );
     return results.map((result) => result.status === "fulfilled" ? result.value : rpcErrorResponse(result.reason));
+  }
+  /** Send a one-way notification to a single connected client. */
+  notify(connectionId, method, args = [], additionID) {
+    const connection = this.connections.get(connectionId);
+    if (!connection) {
+      return Promise.reject(new Error(`Unknown connection '${connectionId}'.`));
+    }
+    return connection.notify(method, args, additionID);
+  }
+  /** Send a one-way notification to every connected client. */
+  async broadcastNotify(method, args = [], additionID) {
+    await Promise.allSettled(
+      [...this.connections.values()].map((connection) => connection.notify(method, args, additionID))
+    );
   }
   close(callback) {
     for (const connection of this.connections.values()) {

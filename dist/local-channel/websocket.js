@@ -65,6 +65,10 @@ class WebSocketChannel {
     onCall(handler) {
         this.pushHandler = handler;
     }
+    /** Register a handler for server-initiated one-way notifications. */
+    onNotify(handler) {
+        this.notifyHandler = handler;
+    }
     /** Register a handler for server-initiated streams. */
     onStream(handler) {
         this.streamHandler = handler;
@@ -379,7 +383,7 @@ class WebSocketChannel {
     }
     handleMessage(data) {
         var _a, _b, _c;
-        var _d, _e;
+        var _d, _e, _f, _g;
         let message;
         try {
             message = (0, wsFrame_1.decodeFrame)(data, this.binaryType);
@@ -424,6 +428,17 @@ class WebSocketChannel {
                     id: message.id,
                 };
                 void this.handleIncomingCall(message.id, request);
+                return;
+            }
+            case 'notify': {
+                const request = {
+                    mjRPCClient: '2.0',
+                    method: message.method,
+                    args: (_f = message.args) !== null && _f !== void 0 ? _f : [],
+                    additionID: (_g = message.service) !== null && _g !== void 0 ? _g : 'default',
+                    id: `notify_${(0, random_id_1.getUniqueID)()}`,
+                };
+                void this.handleIncomingNotify(request);
                 return;
             }
             case 'ping': {
@@ -542,6 +557,17 @@ class WebSocketChannel {
         }
         catch (e) {
             // Socket gone; drop the result.
+        }
+    }
+    async handleIncomingNotify(request) {
+        if (!this.notifyHandler) {
+            return;
+        }
+        try {
+            await this.notifyHandler(request);
+        }
+        catch (e) {
+            // One-way notification: there is no result to return.
         }
     }
     handleStreamOpen(message) {

@@ -149,6 +149,20 @@ export class QrpcClientFactory {
                 };
             }
         });
+
+        if (typeof channel.onNotify === 'function') {
+            channel.onNotify(async (request: rpcRequest): Promise<void> => {
+                if (allowedMethods && !allowedMethods.has(request.method)) {
+                    return;
+                }
+                try {
+                    dispatcher.checkRequestType(request);
+                    await dispatcher.parseMethod(request);
+                } catch (e) {
+                    // One-way notification: there is no result to return.
+                }
+            });
+        }
     }
 
     /**
