@@ -2,6 +2,12 @@ import type { QrpcCallContext } from './interfaces';
 
 const CALL_CONTEXT_MARKER = Symbol('qrpc.callContext');
 const CALL_REPLAYED_MARKER = Symbol('qrpc.callReplayed');
+const CALL_POLICY_RUNTIME_MARKER = Symbol('qrpc.callPolicyRuntime');
+
+export interface QrpcCallPolicyRuntime {
+    taskPolicy?: any;
+    timeoutMs?: number;
+}
 
 /** Mark a structured call context so parseMethod can separate it from business args. */
 export const markCallContext = (context: QrpcCallContext): QrpcCallContext => {
@@ -29,4 +35,22 @@ export const markCallReplayed = (context: QrpcCallContext): void => {
 
 export const isCallReplayed = (context: QrpcCallContext | undefined): boolean => {
     return !!context && (context as any)[CALL_REPLAYED_MARKER] === true;
+};
+
+/** Attach the per-request policy runtime used by task operations. */
+export const setCallPolicyRuntime = (
+    context: QrpcCallContext,
+    runtime: QrpcCallPolicyRuntime,
+): void => {
+    Object.defineProperty(context, CALL_POLICY_RUNTIME_MARKER, {
+        value: runtime,
+        enumerable: false,
+        configurable: true,
+    });
+};
+
+export const getCallPolicyRuntime = (
+    context: QrpcCallContext | undefined,
+): QrpcCallPolicyRuntime | undefined => {
+    return context ? (context as any)[CALL_POLICY_RUNTIME_MARKER] : undefined;
 };

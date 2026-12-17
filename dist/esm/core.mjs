@@ -13,6 +13,7 @@ var __export = (target, all) => {
 // src/context.ts
 var CALL_CONTEXT_MARKER = /* @__PURE__ */ Symbol("qrpc.callContext");
 var CALL_REPLAYED_MARKER = /* @__PURE__ */ Symbol("qrpc.callReplayed");
+var CALL_POLICY_RUNTIME_MARKER = /* @__PURE__ */ Symbol("qrpc.callPolicyRuntime");
 var markCallContext = (context) => {
   Object.defineProperty(context, CALL_CONTEXT_MARKER, {
     value: true,
@@ -33,6 +34,16 @@ var markCallReplayed = (context) => {
 var isCallReplayed = (context) => {
   return !!context && context[CALL_REPLAYED_MARKER] === true;
 };
+var setCallPolicyRuntime = (context, runtime) => {
+  Object.defineProperty(context, CALL_POLICY_RUNTIME_MARKER, {
+    value: runtime,
+    enumerable: false,
+    configurable: true
+  });
+};
+var getCallPolicyRuntime = (context) => {
+  return context ? context[CALL_POLICY_RUNTIME_MARKER] : void 0;
+};
 
 // src/errors.ts
 var QrpcErrorCode = {
@@ -46,6 +57,7 @@ var QrpcErrorCode = {
   TASK_EXPIRED: 1007,
   TASK_NOT_CANCELLABLE: 1008,
   TASK_IN_PROGRESS: 1009,
+  IDEMPOTENCY_CONFLICT: 1010,
   UNAUTHORIZED: 2e3,
   FORBIDDEN: 2001,
   TIMEOUT: 3e3,
@@ -89,6 +101,7 @@ var httpStatusForError = (code) => {
       return 410;
     case QrpcErrorCode.TASK_NOT_CANCELLABLE:
     case QrpcErrorCode.TASK_IN_PROGRESS:
+    case QrpcErrorCode.IDEMPOTENCY_CONFLICT:
       return 409;
     case QrpcErrorCode.METHOD_NOT_FOUND:
     case QrpcErrorCode.SERVICE_NOT_FOUND:
@@ -429,6 +442,779 @@ var getUniqueID = () => {
   return `${Date.now().toString(36)}-${counter.toString(36)}-${instanceId}`;
 };
 
+// src/utils/binaryCodec.ts
+var binaryCodec_exports = {};
+__export(binaryCodec_exports, {
+  BINARY_PLACEHOLDER_PREFIX: () => BINARY_PLACEHOLDER_PREFIX,
+  extractBinary: () => extractBinary,
+  isBinaryData: () => isBinaryData,
+  isBinaryPlaceholder: () => isBinaryPlaceholder,
+  restoreBinary: () => restoreBinary,
+  toBlob: () => toBlob
+});
+var BINARY_PLACEHOLDER_PREFIX = "__qrpc_binary_data_id_";
+var HOST_LITTLE_ENDIAN = (() => {
+  const buffer = new ArrayBuffer(2);
+  new DataView(buffer).setUint16(0, 1, true);
+  return new Uint8Array(buffer)[0] === 1;
+})();
+var typedArrayCtors = {};
+var registerTypedArray = (name, ctor) => {
+  if (typeof ctor !== "undefined") {
+    typedArrayCtors[name] = ctor;
+  }
+};
+registerTypedArray("Int8Array", typeof Int8Array !== "undefined" ? Int8Array : void 0);
+registerTypedArray("Uint8Array", typeof Uint8Array !== "undefined" ? Uint8Array : void 0);
+registerTypedArray("Uint8ClampedArray", typeof Uint8ClampedArray !== "undefined" ? Uint8ClampedArray : void 0);
+registerTypedArray("Int16Array", typeof Int16Array !== "undefined" ? Int16Array : void 0);
+registerTypedArray("Uint16Array", typeof Uint16Array !== "undefined" ? Uint16Array : void 0);
+registerTypedArray("Int32Array", typeof Int32Array !== "undefined" ? Int32Array : void 0);
+registerTypedArray("Uint32Array", typeof Uint32Array !== "undefined" ? Uint32Array : void 0);
+registerTypedArray("Float32Array", typeof Float32Array !== "undefined" ? Float32Array : void 0);
+registerTypedArray("Float64Array", typeof Float64Array !== "undefined" ? Float64Array : void 0);
+registerTypedArray("BigInt64Array", typeof BigInt64Array !== "undefined" ? BigInt64Array : void 0);
+registerTypedArray("BigUint64Array", typeof BigUint64Array !== "undefined" ? BigUint64Array : void 0);
+var tagName = (value) => {
+  const tag = Object.prototype.toString.call(value);
+  const match = /^\[object (.+)\]$/.exec(tag);
+  return match ? match[1] : value?.constructor?.name ?? "Uint8Array";
+};
+var describeBinary = (value) => {
+  if (typeof Buffer !== "undefined" && Buffer.isBuffer(value)) {
+    return { type: "Buffer", length: value.byteLength };
+  }
+  if (value instanceof ArrayBuffer) {
+    return { type: "ArrayBuffer", length: value.byteLength };
+  }
+  if (value instanceof DataView) {
+    return { type: "DataView", length: value.byteLength };
+  }
+  if (ArrayBuffer.isView(value)) {
+    const view = value;
+    const type = tagName(value);
+    const bytesPerElement = view.BYTES_PER_ELEMENT || 1;
+    const elementCount = typeof view.length === "number" ? view.length : Math.floor(value.byteLength / bytesPerElement);
+    return {
+      type,
+      length: value.byteLength,
+      elementCount,
+      littleEndian: HOST_LITTLE_ENDIAN
+    };
+  }
+  if (typeof Blob !== "undefined" && value instanceof Blob) {
+    const isFile = typeof File !== "undefined" && value instanceof File;
+    return {
+      type: isFile ? "File" : "Blob",
+      length: value.size,
+      name: isFile ? value.name : void 0,
+      mime: value.type || void 0
+    };
+  }
+  return { type: "Uint8Array", length: 0 };
+};
+var isBinaryData = (value) => {
+  if (value === null || value === void 0) {
+    return false;
+  }
+  if (value instanceof ArrayBuffer) {
+    return true;
+  }
+  if (ArrayBuffer.isView(value)) {
+    return true;
+  }
+  if (typeof Blob !== "undefined" && value instanceof Blob) {
+    return true;
+  }
+  return false;
+};
+var isBinaryPlaceholder = (value) => {
+  return typeof value === "string" && value.startsWith(BINARY_PLACEHOLDER_PREFIX);
+};
+var isPlainObject = (value) => {
+  if (value === null || typeof value !== "object") {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+};
+var assignOwn = (target, key, value) => {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    configurable: true,
+    writable: true
+  });
+};
+var isPassthroughObject = (value) => {
+  return value instanceof Date || value instanceof RegExp || value instanceof Error || typeof value.toJSON === "function";
+};
+var MAP_TAG = "__qrpc_encoded_map__";
+var SET_TAG = "__qrpc_encoded_set__";
+var walkExtract = (value, binaries, seen) => {
+  if (isBinaryData(value)) {
+    const id = `${BINARY_PLACEHOLDER_PREFIX}${getUniqueID()}`;
+    binaries.push({ id, data: value, meta: describeBinary(value) });
+    return id;
+  }
+  if (Array.isArray(value)) {
+    if (seen.has(value)) {
+      throw new Error("Cannot serialize a circular structure.");
+    }
+    seen.add(value);
+    const out = value.map((v) => walkExtract(v, binaries, seen));
+    seen.delete(value);
+    return out;
+  }
+  if (value instanceof Map) {
+    if (seen.has(value)) {
+      throw new Error("Cannot serialize a circular structure.");
+    }
+    seen.add(value);
+    const entries = [...value.entries()].map(([key, item]) => [
+      walkExtract(key, binaries, seen),
+      walkExtract(item, binaries, seen)
+    ]);
+    seen.delete(value);
+    return { [MAP_TAG]: entries };
+  }
+  if (value instanceof Set) {
+    if (seen.has(value)) {
+      throw new Error("Cannot serialize a circular structure.");
+    }
+    seen.add(value);
+    const values = [...value.values()].map((item) => walkExtract(item, binaries, seen));
+    seen.delete(value);
+    return { [SET_TAG]: values };
+  }
+  if (value !== null && typeof value === "object" && !isPassthroughObject(value)) {
+    if (seen.has(value)) {
+      throw new Error("Cannot serialize a circular structure.");
+    }
+    seen.add(value);
+    const out = {};
+    for (const key of Object.keys(value)) {
+      assignOwn(out, key, walkExtract(value[key], binaries, seen));
+    }
+    seen.delete(value);
+    return out;
+  }
+  return value;
+};
+var requiresTransform = (value, seen) => {
+  if (isBinaryData(value)) {
+    return true;
+  }
+  if (Array.isArray(value)) {
+    if (seen.has(value)) {
+      throw new Error("Cannot serialize a circular structure.");
+    }
+    seen.add(value);
+    let result = false;
+    for (const item of value) {
+      if (requiresTransform(item, seen)) {
+        result = true;
+        break;
+      }
+    }
+    seen.delete(value);
+    return result;
+  }
+  if (value instanceof Map || value instanceof Set) {
+    return true;
+  }
+  if (value !== null && typeof value === "object" && !isPassthroughObject(value)) {
+    if (seen.has(value)) {
+      throw new Error("Cannot serialize a circular structure.");
+    }
+    seen.add(value);
+    let result = false;
+    for (const key of Object.keys(value)) {
+      if (requiresTransform(value[key], seen)) {
+        result = true;
+        break;
+      }
+    }
+    seen.delete(value);
+    return result;
+  }
+  return false;
+};
+var extractBinary = (input) => {
+  if (!requiresTransform(input, /* @__PURE__ */ new WeakSet())) {
+    return { payload: input, binaries: [] };
+  }
+  const binaries = [];
+  const payload = walkExtract(input, binaries, /* @__PURE__ */ new WeakSet());
+  return { payload, binaries };
+};
+var swapBytes = (bytes, elementSize) => {
+  if (elementSize <= 1) {
+    return bytes;
+  }
+  const out = new Uint8Array(bytes);
+  for (let i = 0; i + elementSize <= out.length; i += elementSize) {
+    for (let a = 0, b = elementSize - 1; a < b; a++, b--) {
+      const tmp = out[i + a];
+      out[i + a] = out[i + b];
+      out[i + b] = tmp;
+    }
+  }
+  return out;
+};
+var asBytes = (data) => {
+  if (data instanceof Uint8Array) {
+    return data;
+  }
+  if (data instanceof ArrayBuffer) {
+    return new Uint8Array(data);
+  }
+  if (ArrayBuffer.isView(data)) {
+    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  }
+  return void 0;
+};
+var materializeBinary = (data, meta) => {
+  if (!meta) {
+    return data;
+  }
+  const bytes = asBytes(data);
+  if (!bytes) {
+    return data;
+  }
+  switch (meta.type) {
+    case "ArrayBuffer":
+      return new Uint8Array(bytes).buffer;
+    case "DataView": {
+      const copy = new Uint8Array(bytes);
+      return new DataView(copy.buffer);
+    }
+    case "Buffer":
+      return typeof Buffer !== "undefined" ? Buffer.from(bytes) : bytes;
+    case "Blob":
+    case "File": {
+      if (typeof Blob === "undefined") {
+        return bytes;
+      }
+      const blob = new Blob([bytes], meta.mime ? { type: meta.mime } : void 0);
+      if (meta.type === "File" && typeof File !== "undefined") {
+        try {
+          return new File([bytes], meta.name ?? "blob", meta.mime ? { type: meta.mime } : void 0);
+        } catch (e) {
+          return blob;
+        }
+      }
+      return blob;
+    }
+    default: {
+      const Ctor = typedArrayCtors[meta.type];
+      if (!Ctor) {
+        return bytes;
+      }
+      const bytesPerElement = Ctor.BYTES_PER_ELEMENT || 1;
+      const elementCount = meta.elementCount ?? Math.floor(bytes.byteLength / bytesPerElement);
+      let source = bytes;
+      if (bytesPerElement > 1 && meta.littleEndian !== void 0 && meta.littleEndian !== HOST_LITTLE_ENDIAN) {
+        source = swapBytes(bytes, bytesPerElement);
+      }
+      const copy = new Uint8Array(source);
+      return new Ctor(copy.buffer, 0, elementCount);
+    }
+  }
+};
+var toBinaryMap = (binaries) => {
+  if (binaries instanceof Map) {
+    return binaries;
+  }
+  const map = /* @__PURE__ */ new Map();
+  for (const item of binaries) {
+    if (item && item.id !== void 0) {
+      map.set(item.id, item);
+    }
+  }
+  return map;
+};
+var walkRestore = (value, binaries) => {
+  if (isBinaryPlaceholder(value)) {
+    const item = binaries.get(value);
+    return item ? materializeBinary(item.data, item.meta) : value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((v) => walkRestore(v, binaries));
+  }
+  if (isPlainObject(value)) {
+    const keys = Object.keys(value);
+    if (keys.length === 1 && keys[0] === MAP_TAG) {
+      const entries = value[MAP_TAG];
+      return new Map(entries.map(([key, item]) => [
+        walkRestore(key, binaries),
+        walkRestore(item, binaries)
+      ]));
+    }
+    if (keys.length === 1 && keys[0] === SET_TAG) {
+      const values = value[SET_TAG];
+      return new Set(values.map((item) => walkRestore(item, binaries)));
+    }
+    const out = {};
+    for (const key of keys) {
+      assignOwn(out, key, walkRestore(value[key], binaries));
+    }
+    return out;
+  }
+  return value;
+};
+var restoreBinary = (payload, binaries) => {
+  return walkRestore(payload, toBinaryMap(binaries));
+};
+var toBlob = (data) => {
+  if (typeof Blob !== "undefined" && data instanceof Blob) {
+    return data;
+  }
+  if (data instanceof ArrayBuffer) {
+    return new Blob([data]);
+  }
+  if (ArrayBuffer.isView(data)) {
+    return new Blob([data]);
+  }
+  return new Blob([data]);
+};
+
+// src/utils/taskDigest.ts
+var TASK_DIGEST_VERSION = 1;
+var toHex = (bytes) => {
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) {
+    out += bytes[i].toString(16).padStart(2, "0");
+  }
+  return out;
+};
+var utf8Bytes = (value) => {
+  if (typeof TextEncoder !== "undefined") {
+    return new TextEncoder().encode(value);
+  }
+  if (typeof Buffer !== "undefined") {
+    return new Uint8Array(Buffer.from(value, "utf8"));
+  }
+  const encoded = unescape(encodeURIComponent(value));
+  const bytes = new Uint8Array(encoded.length);
+  for (let i = 0; i < encoded.length; i++) {
+    bytes[i] = encoded.charCodeAt(i);
+  }
+  return bytes;
+};
+var SHA256_K = new Uint32Array([
+  1116352408,
+  1899447441,
+  3049323471,
+  3921009573,
+  961987163,
+  1508970993,
+  2453635748,
+  2870763221,
+  3624381080,
+  310598401,
+  607225278,
+  1426881987,
+  1925078388,
+  2162078206,
+  2614888103,
+  3248222580,
+  3835390401,
+  4022224774,
+  264347078,
+  604807628,
+  770255983,
+  1249150122,
+  1555081692,
+  1996064986,
+  2554220882,
+  2821834349,
+  2952996808,
+  3210313671,
+  3336571891,
+  3584528711,
+  113926993,
+  338241895,
+  666307205,
+  773529912,
+  1294757372,
+  1396182291,
+  1695183700,
+  1986661051,
+  2177026350,
+  2456956037,
+  2730485921,
+  2820302411,
+  3259730800,
+  3345764771,
+  3516065817,
+  3600352804,
+  4094571909,
+  275423344,
+  430227734,
+  506948616,
+  659060556,
+  883997877,
+  958139571,
+  1322822218,
+  1537002063,
+  1747873779,
+  1955562222,
+  2024104815,
+  2227730452,
+  2361852424,
+  2428436474,
+  2756734187,
+  3204031479,
+  3329325298
+]);
+var rotr = (value, bits) => value >>> bits | value << 32 - bits;
+var sha256Hex = (input) => {
+  const bytes = utf8Bytes(input);
+  const bitLength = bytes.length * 8;
+  const paddedLength = bytes.length + 9 + 63 >> 6 << 6;
+  const data = new Uint8Array(paddedLength);
+  data.set(bytes);
+  data[bytes.length] = 128;
+  const view = new DataView(data.buffer);
+  const highBits = Math.floor(bitLength / 4294967296);
+  const lowBits = bitLength >>> 0;
+  view.setUint32(paddedLength - 8, highBits, false);
+  view.setUint32(paddedLength - 4, lowBits, false);
+  const h = new Uint32Array([
+    1779033703,
+    3144134277,
+    1013904242,
+    2773480762,
+    1359893119,
+    2600822924,
+    528734635,
+    1541459225
+  ]);
+  const w = new Uint32Array(64);
+  for (let offset = 0; offset < paddedLength; offset += 64) {
+    for (let i = 0; i < 16; i++) {
+      w[i] = view.getUint32(offset + i * 4, false);
+    }
+    for (let i = 16; i < 64; i++) {
+      const s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ w[i - 15] >>> 3;
+      const s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ w[i - 2] >>> 10;
+      w[i] = w[i - 16] + s0 + w[i - 7] + s1 >>> 0;
+    }
+    let a = h[0], b = h[1], c = h[2], d = h[3];
+    let e = h[4], f = h[5], g = h[6], hh = h[7];
+    for (let i = 0; i < 64; i++) {
+      const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      const ch = e & f ^ ~e & g;
+      const temp1 = hh + S1 + ch + SHA256_K[i] + w[i] >>> 0;
+      const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      const maj = a & b ^ a & c ^ b & c;
+      const temp2 = S0 + maj >>> 0;
+      hh = g;
+      g = f;
+      f = e;
+      e = d + temp1 >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = temp1 + temp2 >>> 0;
+    }
+    h[0] = h[0] + a >>> 0;
+    h[1] = h[1] + b >>> 0;
+    h[2] = h[2] + c >>> 0;
+    h[3] = h[3] + d >>> 0;
+    h[4] = h[4] + e >>> 0;
+    h[5] = h[5] + f >>> 0;
+    h[6] = h[6] + g >>> 0;
+    h[7] = h[7] + hh >>> 0;
+  }
+  return [...h].map((v) => v.toString(16).padStart(8, "0")).join("");
+};
+var binaryBytes = (value) => {
+  if (typeof Buffer !== "undefined" && Buffer.isBuffer(value)) {
+    return { type: "Buffer", bytes: new Uint8Array(value.buffer, value.byteOffset, value.byteLength) };
+  }
+  if (value instanceof ArrayBuffer) {
+    return { type: "ArrayBuffer", bytes: new Uint8Array(value) };
+  }
+  if (ArrayBuffer.isView(value)) {
+    if (value instanceof DataView) {
+      return { type: "DataView", bytes: new Uint8Array(value.buffer, value.byteOffset, value.byteLength) };
+    }
+    const ctorName = value?.constructor?.name ?? "Uint8Array";
+    return { type: ctorName, bytes: new Uint8Array(value.buffer, value.byteOffset, value.byteLength) };
+  }
+  return void 0;
+};
+var quote = (value) => JSON.stringify(value);
+var encodeValue = async (value, ancestors) => {
+  if (value === null || value === void 0) {
+    return value === null ? '["null"]' : '["undefined"]';
+  }
+  const type = typeof value;
+  if (type === "boolean") {
+    return `["boolean",${value ? "true" : "false"}]`;
+  }
+  if (type === "number") {
+    if (Number.isNaN(value)) {
+      return '["number","NaN"]';
+    }
+    if (value === Infinity) {
+      return '["number","Infinity"]';
+    }
+    if (value === -Infinity) {
+      return '["number","-Infinity"]';
+    }
+    if (Object.is(value, -0)) {
+      return '["number","-0"]';
+    }
+    return `["number",${quote(String(value))}]`;
+  }
+  if (type === "bigint") {
+    return `["bigint",${quote(value.toString())}]`;
+  }
+  if (type === "string") {
+    if (value.startsWith(BINARY_PLACEHOLDER_PREFIX)) {
+      return '["binary-placeholder"]';
+    }
+    return `["string",${quote(value)}]`;
+  }
+  if (type !== "object") {
+    throw new QrpcError({
+      code: QrpcErrorCode.INVALID_REQUEST,
+      message: `Unsupported task argument type '${type}'.`,
+      origin: "remote"
+    });
+  }
+  if (ancestors.has(value)) {
+    throw new QrpcError({
+      code: QrpcErrorCode.INVALID_REQUEST,
+      message: "Circular task argument.",
+      origin: "remote"
+    });
+  }
+  ancestors.add(value);
+  try {
+    if (value instanceof Date) {
+      return `["date",${quote(String(value.getTime()))}]`;
+    }
+    if (value instanceof RegExp) {
+      return `["regexp",${quote(value.source)},${quote(value.flags)}]`;
+    }
+    if (typeof Blob !== "undefined" && value instanceof Blob) {
+      const isFile = typeof File !== "undefined" && value instanceof File;
+      const buffer = await value.arrayBuffer();
+      const bytes = new Uint8Array(buffer);
+      const name = isFile ? value.name : "";
+      return `["binary",${quote(isFile ? "File" : "Blob")},${bytes.length},${quote(value.type ?? "")},${quote(name)},${quote(toHex(bytes))}]`;
+    }
+    const binary = binaryBytes(value);
+    if (binary) {
+      return `["binary",${quote(binary.type)},${binary.bytes.length},${quote(toHex(binary.bytes))}]`;
+    }
+    if (Array.isArray(value)) {
+      const items = [];
+      for (const item of value) {
+        items.push(await encodeValue(item, ancestors));
+      }
+      return `["array",[${items.join(",")}]]`;
+    }
+    if (value instanceof Map) {
+      const entries2 = [];
+      for (const [key, item] of value.entries()) {
+        entries2.push(`[${await encodeValue(key, ancestors)},${await encodeValue(item, ancestors)}]`);
+      }
+      entries2.sort();
+      return `["map",[${entries2.join(",")}]]`;
+    }
+    if (value instanceof Set) {
+      const items = [];
+      for (const item of value.values()) {
+        items.push(await encodeValue(item, ancestors));
+      }
+      items.sort();
+      return `["set",[${items.join(",")}]]`;
+    }
+    const keys = Object.keys(value).sort();
+    const entries = [];
+    for (const key of keys) {
+      entries.push(`${quote(key)}:${await encodeValue(value[key], ancestors)}`);
+    }
+    return `["object",{${entries.join(",")}}]`;
+  } finally {
+    ancestors.delete(value);
+  }
+};
+var canonicalizeTaskArgs = async (value) => {
+  return encodeValue(value, /* @__PURE__ */ new Set());
+};
+var computeTaskDigest = async (value) => {
+  const canonical = await canonicalizeTaskArgs(value);
+  return {
+    version: TASK_DIGEST_VERSION,
+    value: sha256Hex(`qrpc-task-digest-v${TASK_DIGEST_VERSION}\0${canonical}`)
+  };
+};
+var taskDigestsEqual = (a, b) => {
+  return !!a && !!b && a.version === b.version && a.value === b.value;
+};
+
+// src/policy.ts
+var DEFAULT_POLICY_TIMEOUT_MS = 1e4;
+var DEFAULT_AFTER_CALL_TIMEOUT_MS = 1e3;
+var assertFunction = (value, name) => {
+  if (typeof value !== "function") {
+    throw new Error(`${name} must be a function.`);
+  }
+};
+var validateDuration = (value, name, fallback) => {
+  if (value === void 0) {
+    return fallback;
+  }
+  if (!Number.isFinite(value) || value < 0) {
+    throw new Error(`${name} must be a non-negative finite number.`);
+  }
+  return value;
+};
+var validateDispatcherSupport = (dispatcher) => {
+  const candidate = dispatcher;
+  if (typeof candidate.validatePolicySupport === "function") {
+    candidate.validatePolicySupport();
+    return;
+  }
+  if (typeof candidate.resolveRoute !== "function") {
+    throw new Error("Protected mode requires dispatcher.resolveRoute() or a route adapter.");
+  }
+};
+var validatePolicyOptions = (options, dispatcher) => {
+  const mode = options.policyMode ?? "disabled";
+  if (mode !== "disabled" && mode !== "required") {
+    throw new Error(`Unsupported policyMode '${String(mode)}'.`);
+  }
+  const hasPolicy = options.policy !== void 0;
+  const hasTaskPolicy = options.taskPolicy !== void 0;
+  if (mode === "required" || hasPolicy || hasTaskPolicy) {
+    if (!hasPolicy || !hasTaskPolicy) {
+      throw new Error("Protected mode requires both policy and taskPolicy.");
+    }
+    const policy = options.policy;
+    assertFunction(policy.resolveContext, "policy.resolveContext");
+    assertFunction(policy.beforeCall, "policy.beforeCall");
+    if (policy.afterCall !== void 0) {
+      assertFunction(policy.afterCall, "policy.afterCall");
+    }
+    if (policy.mapLegacyUser !== void 0) {
+      assertFunction(policy.mapLegacyUser, "policy.mapLegacyUser");
+    }
+    const taskPolicy = options.taskPolicy;
+    assertFunction(taskPolicy.getTaskScope, "taskPolicy.getTaskScope");
+    assertFunction(taskPolicy.authorizeTask, "taskPolicy.authorizeTask");
+    if (taskPolicy.getTaskResourceId !== void 0) {
+      assertFunction(taskPolicy.getTaskResourceId, "taskPolicy.getTaskResourceId");
+    }
+    if (dispatcher) {
+      validateDispatcherSupport(dispatcher);
+    }
+  }
+  return {
+    enabled: hasPolicy && hasTaskPolicy,
+    timeoutMs: validateDuration(options.policyTimeoutMs, "policyTimeoutMs", DEFAULT_POLICY_TIMEOUT_MS),
+    afterCallTimeoutMs: validateDuration(
+      options.afterCallTimeoutMs,
+      "afterCallTimeoutMs",
+      DEFAULT_AFTER_CALL_TIMEOUT_MS
+    )
+  };
+};
+var cloneAndFreeze = (value, seen) => {
+  if (value === null || typeof value !== "object") {
+    return value;
+  }
+  if (seen.has(value)) {
+    return seen.get(value);
+  }
+  if (value instanceof Date) {
+    return new Date(value.getTime());
+  }
+  const isArray = Array.isArray(value);
+  const proto = Object.getPrototypeOf(value);
+  if (!isArray && proto !== Object.prototype && proto !== null) {
+    return value;
+  }
+  const out = isArray ? [] : {};
+  seen.set(value, out);
+  for (const key of Object.keys(value)) {
+    Object.defineProperty(out, key, {
+      value: cloneAndFreeze(value[key], seen),
+      enumerable: true,
+      configurable: true,
+      writable: true
+    });
+  }
+  return Object.freeze(out);
+};
+var snapshotContext = (value) => {
+  if (value === null || typeof value !== "object") {
+    return value;
+  }
+  return cloneAndFreeze(value, /* @__PURE__ */ new WeakMap());
+};
+var buildPolicyCall = (call, context, kind, args) => {
+  const view = {
+    requestId: call.requestId,
+    service: call.service,
+    method: call.method,
+    transport: call.transport,
+    taskId: call.taskId,
+    idempotencyKey: call.idempotencyKey,
+    deadline: call.deadline,
+    signal: call.signal,
+    meta: call.meta ? Object.freeze({ ...call.meta }) : void 0,
+    user: call.user,
+    startedAt: call.startedAt,
+    context,
+    kind,
+    args: Object.freeze([...args])
+  };
+  return Object.freeze(view);
+};
+var runPolicyHook = (label, timeoutMs, invoke) => {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let timer;
+    const finish = (callback) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      if (timer !== void 0) {
+        clearTimeout(timer);
+      }
+      callback();
+    };
+    if (timeoutMs > 0) {
+      timer = setTimeout(() => {
+        finish(() => reject(new QrpcError({
+          code: QrpcErrorCode.TIMEOUT,
+          message: `Policy ${label} timed out.`,
+          origin: "remote"
+        })));
+      }, timeoutMs);
+    }
+    let result;
+    try {
+      result = invoke();
+    } catch (e) {
+      finish(() => reject(e));
+      return;
+    }
+    Promise.resolve(result).then(
+      (value) => finish(() => resolve(value)),
+      (error) => finish(() => reject(error))
+    );
+  });
+};
+
 // src/tasks.ts
 var QRPC_TASK_SERVICE = "__qrpc_task";
 var SequentialTaskIdGenerator = class {
@@ -436,37 +1222,103 @@ var SequentialTaskIdGenerator = class {
     return `task_${getUniqueID()}`;
   }
 };
+var encodeTuple = (parts) => {
+  return parts.map((part) => `${part.length}:${part}`).join("|");
+};
+var hasScopedStoreMethods = (value) => {
+  return !!value && typeof value.begin === "function" && typeof value.get === "function" && typeof value.update === "function" && typeof value.findByIdempotency === "function" && typeof value.deleteResult === "function" && typeof value.releaseIdempotency === "function";
+};
 var InMemoryTaskStore = class {
   constructor(clock = () => Date.now()) {
     this.clock = clock;
+    // Phase 1 legacy storage (unscoped), kept for backwards compatibility.
     this.tasks = /* @__PURE__ */ new Map();
     this.idempotency = /* @__PURE__ */ new Map();
+    // Phase 2 scoped storage with independent idempotency index and digests.
+    this.scopedTasks = /* @__PURE__ */ new Map();
+    this.scopedIdempotency = /* @__PURE__ */ new Map();
   }
-  begin(record) {
-    if (this.tasks.has(record.taskId)) {
-      return { created: false, record: this.tasks.get(record.taskId) };
+  begin(recordOrScope, maybeRecord, digest) {
+    if (typeof recordOrScope !== "string") {
+      const record = recordOrScope;
+      if (this.tasks.has(record.taskId)) {
+        return { created: false, record: this.tasks.get(record.taskId) };
+      }
+      if (record.idempotencyKey) {
+        const existingId = this.idempotency.get(record.idempotencyKey);
+        if (existingId && this.tasks.has(existingId)) {
+          return { created: false, record: this.tasks.get(existingId) };
+        }
+      }
+      this.tasks.set(record.taskId, record);
+      if (record.idempotencyKey) {
+        this.idempotency.set(record.idempotencyKey, record.taskId);
+      }
+      return { created: true, record };
     }
-    if (record.idempotencyKey) {
-      const existingId = this.idempotency.get(record.idempotencyKey);
-      if (existingId && this.tasks.has(existingId)) {
-        return { created: false, record: this.tasks.get(existingId) };
+    const scope = recordOrScope;
+    const input = maybeRecord;
+    let scopeTasks = this.scopedTasks.get(scope);
+    if (scopeTasks?.has(input.taskId)) {
+      const existing = scopeTasks.get(input.taskId);
+      return { status: "existing", record: existing, digest: existing.digest };
+    }
+    if (input.idempotencyKey !== void 0) {
+      const key = encodeTuple([scope, input.service, input.method, input.idempotencyKey]);
+      const existingEntry = this.scopedIdempotency.get(key);
+      const existing = existingEntry ? this.scopedTasks.get(existingEntry.scope)?.get(existingEntry.taskId) : void 0;
+      if (existing) {
+        return { status: "existing", record: existing, digest: existing.digest };
       }
     }
-    this.tasks.set(record.taskId, record);
-    if (record.idempotencyKey) {
-      this.idempotency.set(record.idempotencyKey, record.taskId);
+    if (!scopeTasks) {
+      scopeTasks = /* @__PURE__ */ new Map();
+      this.scopedTasks.set(scope, scopeTasks);
     }
-    return { created: true, record };
+    const stored = {
+      ...input,
+      version: input.version ?? 1,
+      digest: digest ?? input.digest
+    };
+    scopeTasks.set(stored.taskId, stored);
+    if (stored.idempotencyKey !== void 0) {
+      const key = encodeTuple([scope, stored.service, stored.method, stored.idempotencyKey]);
+      this.scopedIdempotency.set(key, { scope, taskId: stored.taskId });
+    }
+    return { status: "created", record: stored, digest: stored.digest };
   }
-  get(taskId) {
-    return this.tasks.get(taskId);
+  get(scopeOrTaskId, maybeTaskId) {
+    if (maybeTaskId === void 0) {
+      return this.tasks.get(scopeOrTaskId);
+    }
+    return this.scopedTasks.get(scopeOrTaskId)?.get(maybeTaskId);
   }
-  update(taskId, patch) {
-    const record = this.tasks.get(taskId);
-    if (!record) {
+  update(scopeOrTaskId, taskIdOrPatch, maybeCondition, maybePatch) {
+    if (typeof taskIdOrPatch !== "string") {
+      const record2 = this.tasks.get(scopeOrTaskId);
+      if (!record2) {
+        return;
+      }
+      Object.assign(record2, taskIdOrPatch, { updatedAt: this.clock() });
       return;
     }
-    Object.assign(record, patch, { updatedAt: this.clock() });
+    const scope = scopeOrTaskId;
+    const taskId = taskIdOrPatch;
+    const condition = maybeCondition ?? {};
+    const patch = maybePatch ?? {};
+    const record = this.scopedTasks.get(scope)?.get(taskId);
+    if (!record) {
+      return void 0;
+    }
+    if (condition.expectedVersion !== void 0 && record.version !== condition.expectedVersion) {
+      return void 0;
+    }
+    if (condition.expectedStatuses && !condition.expectedStatuses.includes(record.status)) {
+      return void 0;
+    }
+    const nextVersion = (record.version ?? 0) + 1;
+    Object.assign(record, patch, { updatedAt: this.clock(), version: nextVersion });
+    return record;
   }
   delete(taskId) {
     const record = this.tasks.get(taskId);
@@ -479,6 +1331,45 @@ var InMemoryTaskStore = class {
     const taskId = this.idempotency.get(key);
     return taskId ? this.tasks.get(taskId) : void 0;
   }
+  findByIdempotency(scope, service, method, idempotencyKey) {
+    const key = encodeTuple([scope, service, method, idempotencyKey]);
+    const entry = this.scopedIdempotency.get(key);
+    if (!entry) {
+      return void 0;
+    }
+    const record = this.scopedTasks.get(entry.scope)?.get(entry.taskId);
+    if (!record) {
+      this.scopedIdempotency.delete(key);
+      return void 0;
+    }
+    return { record, digest: record.digest };
+  }
+  findByIdempotencyByKey(scope, idempotencyKey) {
+    const matches = [];
+    const scopeTasks = this.scopedTasks.get(scope);
+    if (!scopeTasks) {
+      return matches;
+    }
+    for (const record of scopeTasks.values()) {
+      if (record.idempotencyKey === idempotencyKey) {
+        matches.push({ record, digest: record.digest });
+      }
+    }
+    return matches;
+  }
+  deleteResult(scope, taskId) {
+    const record = this.scopedTasks.get(scope)?.get(taskId);
+    if (!record) {
+      return;
+    }
+    delete record.result;
+    record.updatedAt = this.clock();
+    record.version = (record.version ?? 0) + 1;
+  }
+  releaseIdempotency(scope, service, method, idempotencyKey) {
+    const key = encodeTuple([scope, service, method, idempotencyKey]);
+    this.scopedIdempotency.delete(key);
+  }
   purgeExpired(now = this.clock()) {
     for (const [taskId, record] of this.tasks) {
       if (record.expiresAt !== void 0 && record.expiresAt <= now) {
@@ -486,6 +1377,22 @@ var InMemoryTaskStore = class {
         if (record.idempotencyKey) {
           this.idempotency.delete(record.idempotencyKey);
         }
+      }
+    }
+    for (const [scope, scopeTasks] of this.scopedTasks) {
+      for (const [taskId, record] of scopeTasks) {
+        if (record.expiresAt !== void 0 && record.expiresAt <= now) {
+          scopeTasks.delete(taskId);
+        }
+      }
+      if (scopeTasks.size === 0) {
+        this.scopedTasks.delete(scope);
+      }
+    }
+    for (const [key, entry] of this.scopedIdempotency) {
+      const record = this.scopedTasks.get(entry.scope)?.get(entry.taskId);
+      if (!record) {
+        this.scopedIdempotency.delete(key);
       }
     }
   }
@@ -496,11 +1403,153 @@ var isTerminal = (status) => {
 var delay = (ms) => new Promise((resolve) => {
   setTimeout(resolve, ms);
 });
+var taskNotFound = (taskId) => new QrpcError({
+  code: QrpcErrorCode.TASK_NOT_FOUND,
+  message: `Task '${taskId}' not found.`,
+  origin: "remote"
+});
+var taskExpired = (taskId) => new QrpcError({
+  code: QrpcErrorCode.TASK_EXPIRED,
+  message: `Task '${taskId}' expired.`,
+  origin: "remote"
+});
+var idempotencyConflict = () => new QrpcError({
+  code: QrpcErrorCode.IDEMPOTENCY_CONFLICT,
+  message: "Idempotency key conflicts with an existing task.",
+  origin: "remote"
+});
+var sanitizeTaskPolicyError = (e, fallbackMessage) => {
+  if (e instanceof QrpcError) {
+    return new QrpcError({
+      code: e.code,
+      message: e.message,
+      origin: "remote"
+    });
+  }
+  return new QrpcError({
+    code: QrpcErrorCode.INTERNAL_ERROR,
+    message: fallbackMessage,
+    origin: "remote"
+  });
+};
+var runtimeFromCall = (call) => {
+  const runtime = getCallPolicyRuntime(call);
+  if (!runtime?.taskPolicy) {
+    return void 0;
+  }
+  return {
+    taskPolicy: runtime.taskPolicy,
+    timeoutMs: runtime.timeoutMs ?? DEFAULT_POLICY_TIMEOUT_MS
+  };
+};
+var currentTaskRuntime = () => {
+  const call = getRpcCallContext();
+  if (!call) {
+    return void 0;
+  }
+  const runtime = runtimeFromCall(call);
+  if (!runtime) {
+    return void 0;
+  }
+  return { ...runtime, call };
+};
+var policyCallView = (call) => buildPolicyCall(
+  call,
+  call.context,
+  call.kind ?? "call",
+  call.args ?? []
+);
+var runTaskPolicy = async (runtime, label, fallbackMessage, invoke) => {
+  try {
+    return await runPolicyHook(label, runtime.timeoutMs, invoke);
+  } catch (e) {
+    throw sanitizeTaskPolicyError(e, fallbackMessage);
+  }
+};
+var resolveTaskScopeForCall = async (call, runtime) => {
+  const view = policyCallView(call);
+  const scope = await runTaskPolicy(
+    runtime,
+    "getTaskScope",
+    "Task scope resolution failed.",
+    () => runtime.taskPolicy.getTaskScope(view)
+  );
+  if (typeof scope !== "string" || scope.trim().length === 0) {
+    throw new QrpcError({
+      code: QrpcErrorCode.UNAUTHORIZED,
+      message: "Task scope is required.",
+      origin: "remote"
+    });
+  }
+  return scope;
+};
+var resolveTaskResourceIdForCall = async (call, runtime) => {
+  if (!runtime.taskPolicy.getTaskResourceId) {
+    return void 0;
+  }
+  const view = policyCallView(call);
+  const resourceId = await runTaskPolicy(
+    runtime,
+    "getTaskResourceId",
+    "Task resource resolution failed.",
+    () => runtime.taskPolicy.getTaskResourceId(view)
+  );
+  if (resourceId !== void 0 && typeof resourceId !== "string") {
+    throw new QrpcError({
+      code: QrpcErrorCode.INTERNAL_ERROR,
+      message: "Task resource resolution failed.",
+      origin: "remote"
+    });
+  }
+  return resourceId;
+};
+var taskRefFromRecord = (record, scope) => ({
+  taskId: record.taskId,
+  service: record.service,
+  method: record.method,
+  status: record.status,
+  scope,
+  ...record.resourceId !== void 0 ? { resourceId: record.resourceId } : {}
+});
+var authorizeTaskForCall = async (call, runtime, action, task) => {
+  const view = policyCallView(call);
+  await runTaskPolicy(
+    runtime,
+    "authorizeTask",
+    "Task authorization failed.",
+    () => runtime.taskPolicy.authorizeTask(view, action, task)
+  );
+};
+var toTaskView = (record) => {
+  const view = {
+    taskId: record.taskId,
+    service: record.service,
+    method: record.method,
+    status: record.status,
+    createdAt: record.createdAt,
+    updatedAt: record.updatedAt
+  };
+  if (record.expiresAt !== void 0) {
+    view.expiresAt = record.expiresAt;
+  }
+  if (record.resourceId !== void 0) {
+    view.resourceId = record.resourceId;
+  }
+  if (record.result !== void 0) {
+    view.result = record.result;
+  }
+  if (record.error !== void 0) {
+    view.error = record.error;
+  }
+  return view;
+};
 var QrpcTaskRegistry = class {
   constructor(options = {}) {
     this.inflight = /* @__PURE__ */ new Map();
     this.clock = options.clock ?? (() => Date.now());
-    this.store = options.store ?? new InMemoryTaskStore(this.clock);
+    const defaultStore = new InMemoryTaskStore(this.clock);
+    this.store = options.store ?? defaultStore;
+    this.scopedStore = options.scopedStore ?? (hasScopedStoreMethods(this.store) ? this.store : void 0);
     this.idGenerator = options.idGenerator ?? new SequentialTaskIdGenerator();
     this.taskTtlMs = options.taskTtlMs ?? 5 * 60 * 1e3;
     this.defaultWaitTimeoutMs = options.defaultWaitTimeoutMs ?? 3e4;
@@ -512,7 +1561,23 @@ var QrpcTaskRegistry = class {
   get taskStore() {
     return this.store;
   }
+  get scopedTaskStore() {
+    return this.scopedStore;
+  }
+  isTaskExpired(record) {
+    return record.expiresAt !== void 0 && record.expiresAt <= this.now();
+  }
+  inflightKey(scope, taskId) {
+    return scope === void 0 ? taskId : encodeTuple(["scope", scope, taskId]);
+  }
   async execute(request, call, executor) {
+    const runtime = runtimeFromCall(call);
+    if (runtime) {
+      return this.executeScoped(request, call, executor, runtime);
+    }
+    return this.executeLegacy(request, call, executor);
+  }
+  async executeLegacy(request, call, executor) {
     const now = this.now();
     const idempotencyKey = call.idempotencyKey;
     const owner = call.user?.id;
@@ -595,6 +1660,173 @@ var QrpcTaskRegistry = class {
       }
     }
   }
+  async executeScoped(request, call, executor, runtime) {
+    const scoped = this.scopedStore;
+    if (!scoped) {
+      throw new QrpcError({
+        code: QrpcErrorCode.INTERNAL_ERROR,
+        message: "Scoped task store is required in protected mode.",
+        origin: "remote"
+      });
+    }
+    const now = this.now();
+    const idempotencyKey = call.idempotencyKey;
+    const scope = await resolveTaskScopeForCall(call, runtime);
+    const digest = await computeTaskDigest(call.args ?? request.args ?? []);
+    const callService = call.service;
+    const callMethod = call.method;
+    const clientTaskId = call.taskId;
+    let keyBundle;
+    let taskRecord;
+    if (idempotencyKey !== void 0) {
+      keyBundle = await scoped.findByIdempotency(scope, callService, callMethod, idempotencyKey);
+    }
+    if (clientTaskId !== void 0) {
+      taskRecord = await scoped.get(scope, clientTaskId);
+    }
+    let candidate;
+    let conflictAfterAuth = false;
+    if (idempotencyKey !== void 0 && clientTaskId !== void 0) {
+      if (keyBundle && taskRecord) {
+        candidate = { record: keyBundle.record, digest: keyBundle.digest ?? keyBundle.record.digest };
+        conflictAfterAuth = keyBundle.record.taskId !== taskRecord.taskId;
+      } else if (keyBundle) {
+        candidate = { record: keyBundle.record, digest: keyBundle.digest ?? keyBundle.record.digest };
+        conflictAfterAuth = keyBundle.record.taskId !== clientTaskId;
+      } else if (taskRecord) {
+        candidate = { record: taskRecord, digest: taskRecord.digest };
+        conflictAfterAuth = taskRecord.idempotencyKey !== idempotencyKey;
+      } else {
+        throw taskNotFound(clientTaskId);
+      }
+    } else if (idempotencyKey !== void 0) {
+      if (keyBundle) {
+        candidate = { record: keyBundle.record, digest: keyBundle.digest ?? keyBundle.record.digest };
+      }
+    } else if (clientTaskId !== void 0) {
+      if (!taskRecord) {
+        throw taskNotFound(clientTaskId);
+      }
+      candidate = { record: taskRecord, digest: taskRecord.digest };
+    }
+    if (candidate) {
+      const record2 = candidate.record;
+      await authorizeTaskForCall(call, runtime, "replay", taskRefFromRecord(record2, scope));
+      if (conflictAfterAuth) {
+        throw idempotencyConflict();
+      }
+      if (record2.service !== callService || record2.method !== callMethod) {
+        throw idempotencyConflict();
+      }
+      if (clientTaskId !== void 0 && record2.taskId !== clientTaskId) {
+        throw idempotencyConflict();
+      }
+      if (!taskDigestsEqual(candidate.digest ?? record2.digest, digest)) {
+        throw idempotencyConflict();
+      }
+      if (this.isTaskExpired(record2)) {
+        throw taskExpired(record2.taskId);
+      }
+      call.taskId = record2.taskId;
+      markCallReplayed(call);
+      return this.replayOrWaitScoped(scope, record2, call, runtime);
+    }
+    if (clientTaskId !== void 0) {
+      throw taskNotFound(clientTaskId);
+    }
+    const taskId = await this.idGenerator.next({
+      service: callService,
+      method: callMethod,
+      idempotencyKey,
+      meta: call.meta
+    });
+    const resourceId = await resolveTaskResourceIdForCall(call, runtime);
+    const record = {
+      taskId,
+      idempotencyKey,
+      service: callService,
+      method: callMethod,
+      status: "queued",
+      createdAt: now,
+      updatedAt: now,
+      owner: call.user?.id,
+      resourceId,
+      digest
+    };
+    await authorizeTaskForCall(call, runtime, "create", taskRefFromRecord(record, scope));
+    const begun = await scoped.begin(scope, record, digest);
+    if (begun.status !== "created") {
+      const existing = begun.record;
+      if (!existing) {
+        throw idempotencyConflict();
+      }
+      await authorizeTaskForCall(call, runtime, "replay", taskRefFromRecord(existing, scope));
+      if (begun.status === "conflict" || existing.service !== callService || existing.method !== callMethod || !taskDigestsEqual(begun.digest ?? existing.digest, digest)) {
+        throw idempotencyConflict();
+      }
+      if (this.isTaskExpired(existing)) {
+        throw taskExpired(existing.taskId);
+      }
+      call.taskId = existing.taskId;
+      markCallReplayed(call);
+      return this.replayOrWaitScoped(scope, existing, call, runtime);
+    }
+    const created = begun.record ?? record;
+    call.taskId = created.taskId;
+    const controller = new AbortController();
+    const key = this.inflightKey(scope, created.taskId);
+    this.inflight.set(key, { controller });
+    const externalSignal = call.signal;
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        controller.abort();
+      } else {
+        externalSignal.addEventListener("abort", () => controller.abort());
+      }
+    }
+    call.signal = controller.signal;
+    let current = created;
+    try {
+      const running = await scoped.update(
+        scope,
+        created.taskId,
+        { expectedVersion: current.version, expectedStatuses: ["queued"] },
+        { status: "running" }
+      );
+      if (running) {
+        current = running;
+      }
+      const response = await executor();
+      if (controller.signal.aborted) {
+        const error = {
+          code: QrpcErrorCode.CANCELLED,
+          message: "Task cancelled.",
+          origin: "remote"
+        };
+        await this.finishScoped(scope, created.taskId, current.version, "cancelled", { error });
+        return { isErr: true, error };
+      }
+      if (response.isErr) {
+        await this.finishScoped(scope, created.taskId, current.version, "failed", { error: response.error });
+      } else {
+        await this.finishScoped(scope, created.taskId, current.version, "succeeded", { result: response.remoteReturned });
+      }
+      return response;
+    } catch (e) {
+      const error = e instanceof QrpcError ? e.toInfo() : {
+        code: QrpcErrorCode.INTERNAL_ERROR,
+        message: e?.message ?? "Task failed.",
+        origin: "remote"
+      };
+      await this.finishScoped(scope, created.taskId, current.version, "failed", { error });
+      return { isErr: true, error };
+    } finally {
+      this.inflight.delete(key);
+      if (scoped.purgeExpired) {
+        await scoped.purgeExpired(this.now());
+      }
+    }
+  }
   async replayOrWait(record, call) {
     if (record.status === "succeeded") {
       return { isErr: false, remoteReturned: record.result };
@@ -622,6 +1854,44 @@ var QrpcTaskRegistry = class {
       }
     };
   }
+  async replayOrWaitScoped(scope, record, call, runtime) {
+    const toTerminalResponse = async (resultRecord) => {
+      await authorizeTaskForCall(call, runtime, "readResult", taskRefFromRecord(resultRecord, scope));
+      if (resultRecord.status === "succeeded") {
+        return { isErr: false, remoteReturned: resultRecord.result };
+      }
+      if (resultRecord.status === "failed") {
+        return { isErr: true, error: resultRecord.error };
+      }
+      if (resultRecord.status === "cancelled" || resultRecord.status === "expired") {
+        return {
+          isErr: true,
+          error: resultRecord.error ?? {
+            code: resultRecord.status === "expired" ? QrpcErrorCode.TASK_EXPIRED : QrpcErrorCode.CANCELLED,
+            message: `Task ${resultRecord.status}.`,
+            origin: "remote"
+          }
+        };
+      }
+      return {
+        isErr: true,
+        error: resultRecord.error ?? {
+          code: QrpcErrorCode.INTERNAL_ERROR,
+          message: `Task ${resultRecord.status}.`,
+          origin: "remote"
+        }
+      };
+    };
+    if (isTerminal(record.status)) {
+      return toTerminalResponse(record);
+    }
+    const waited = await this.waitScoped(scope, record.taskId, this.waitTimeout(call));
+    if (this.isTaskExpired(waited)) {
+      await authorizeTaskForCall(call, runtime, "readResult", taskRefFromRecord(waited, scope));
+      throw taskExpired(waited.taskId);
+    }
+    return toTerminalResponse(waited);
+  }
   waitTimeout(call) {
     if (call.deadline !== void 0) {
       return Math.max(1, call.deadline - this.now());
@@ -634,6 +1904,19 @@ var QrpcTaskRegistry = class {
       expiresAt: this.now() + this.taskTtlMs,
       ...patch
     });
+  }
+  async finishScoped(scope, taskId, expectedVersion, status, patch) {
+    const scoped = this.scopedStore;
+    return scoped.update(
+      scope,
+      taskId,
+      { expectedVersion },
+      {
+        status,
+        expiresAt: this.now() + this.taskTtlMs,
+        ...patch
+      }
+    );
   }
   async get(taskId, owner) {
     if (this.store.purgeExpired) {
@@ -660,14 +1943,49 @@ var QrpcTaskRegistry = class {
     this.checkOwner(record, owner);
     return record;
   }
+  async getScoped(scope, taskId) {
+    if (!this.scopedStore) {
+      throw new QrpcError({
+        code: QrpcErrorCode.INTERNAL_ERROR,
+        message: "Scoped task store is required in protected mode.",
+        origin: "remote"
+      });
+    }
+    return this.scopedStore.get(scope, taskId);
+  }
+  async getByIdempotencyKeyScoped(scope, service, method, idempotencyKey) {
+    if (!this.scopedStore) {
+      throw new QrpcError({
+        code: QrpcErrorCode.INTERNAL_ERROR,
+        message: "Scoped task store is required in protected mode.",
+        origin: "remote"
+      });
+    }
+    const match = await this.scopedStore.findByIdempotency(scope, service, method, idempotencyKey);
+    return match?.record;
+  }
+  async findByIdempotencyKeyScoped(scope, idempotencyKey) {
+    if (!this.scopedStore) {
+      throw new QrpcError({
+        code: QrpcErrorCode.INTERNAL_ERROR,
+        message: "Scoped task store is required in protected mode.",
+        origin: "remote"
+      });
+    }
+    if (!this.scopedStore.findByIdempotencyByKey) {
+      throw new QrpcError({
+        code: QrpcErrorCode.INVALID_REQUEST,
+        message: "Task lookup requires service, method and idempotency key.",
+        origin: "remote"
+      });
+    }
+    const matches = await this.scopedStore.findByIdempotencyByKey(scope, idempotencyKey);
+    return matches.map((match) => match.record);
+  }
   async cancel(taskId, owner) {
     const record = await this.get(taskId, owner);
     if (!record) {
-      throw new QrpcError({
-        code: QrpcErrorCode.TASK_NOT_FOUND,
-        message: `Task '${taskId}' not found.`,
-        origin: "remote"
-      });
+      throw taskNotFound(taskId);
     }
     if (isTerminal(record.status)) {
       return record;
@@ -684,7 +2002,44 @@ var QrpcTaskRegistry = class {
     await this.finish(taskId, "cancelled", { error });
     return await this.store.get(taskId);
   }
-  async wait(taskId, timeoutMs) {
+  async cancelScoped(scope, taskId) {
+    const scoped = this.scopedStore;
+    if (!scoped) {
+      throw new QrpcError({
+        code: QrpcErrorCode.INTERNAL_ERROR,
+        message: "Scoped task store is required in protected mode.",
+        origin: "remote"
+      });
+    }
+    const record = await scoped.get(scope, taskId);
+    if (!record) {
+      throw taskNotFound(taskId);
+    }
+    if (isTerminal(record.status)) {
+      return record;
+    }
+    const inflight = this.inflight.get(this.inflightKey(scope, taskId));
+    if (inflight) {
+      inflight.controller.abort();
+    }
+    const error = {
+      code: QrpcErrorCode.CANCELLED,
+      message: "Task cancelled.",
+      origin: "remote"
+    };
+    const updated = await scoped.update(
+      scope,
+      taskId,
+      { expectedVersion: record.version, expectedStatuses: ["queued", "running"] },
+      {
+        status: "cancelled",
+        expiresAt: this.now() + this.taskTtlMs,
+        error
+      }
+    );
+    return updated ?? await scoped.get(scope, taskId);
+  }
+  async wait(taskId, timeoutMs, owner) {
     const waitMs = timeoutMs ?? this.defaultWaitTimeoutMs;
     const deadline = this.now() + waitMs;
     while (true) {
@@ -693,13 +2048,42 @@ var QrpcTaskRegistry = class {
       }
       const record = await this.store.get(taskId);
       if (!record) {
+        throw taskNotFound(taskId);
+      }
+      this.checkOwner(record, owner);
+      if (record.expiresAt !== void 0 && record.expiresAt <= this.now()) {
+        return { ...record, status: "expired" };
+      }
+      if (isTerminal(record.status)) {
+        return record;
+      }
+      if (this.now() >= deadline) {
         throw new QrpcError({
-          code: QrpcErrorCode.TASK_NOT_FOUND,
-          message: `Task '${taskId}' not found.`,
+          code: QrpcErrorCode.TIMEOUT,
+          message: `Task '${taskId}' wait timeout after ${waitMs}ms.`,
           origin: "remote"
         });
       }
-      if (record.expiresAt !== void 0 && record.expiresAt <= this.now()) {
+      await delay(this.pollIntervalMs);
+    }
+  }
+  async waitScoped(scope, taskId, timeoutMs) {
+    const scoped = this.scopedStore;
+    if (!scoped) {
+      throw new QrpcError({
+        code: QrpcErrorCode.INTERNAL_ERROR,
+        message: "Scoped task store is required in protected mode.",
+        origin: "remote"
+      });
+    }
+    const waitMs = timeoutMs ?? this.defaultWaitTimeoutMs;
+    const deadline = this.now() + waitMs;
+    while (true) {
+      const record = await scoped.get(scope, taskId);
+      if (!record) {
+        throw taskNotFound(taskId);
+      }
+      if (this.isTaskExpired(record)) {
         return { ...record, status: "expired" };
       }
       if (isTerminal(record.status)) {
@@ -734,32 +2118,121 @@ var QrpcTaskService = class {
     this.registry = registry;
   }
   async get(taskId) {
-    const record = await this.registry.get(taskId, currentTaskOwner());
-    if (!record) {
-      throw new QrpcError({
-        code: QrpcErrorCode.TASK_NOT_FOUND,
-        message: `Task '${taskId}' not found.`,
-        origin: "remote"
-      });
+    const runtime = currentTaskRuntime();
+    if (!runtime) {
+      const record2 = await this.registry.get(taskId, currentTaskOwner());
+      if (!record2) {
+        throw taskNotFound(taskId);
+      }
+      return toTaskView(record2);
     }
-    return record;
+    const scope = await resolveTaskScopeForCall(runtime.call, runtime);
+    const record = await this.registry.getScoped(scope, taskId);
+    if (!record) {
+      throw taskNotFound(taskId);
+    }
+    await authorizeTaskForCall(runtime.call, runtime, "get", taskRefFromRecord(record, scope));
+    if (this.registry.isTaskExpired(record)) {
+      throw taskExpired(taskId);
+    }
+    if (isTerminal(record.status)) {
+      await authorizeTaskForCall(runtime.call, runtime, "readResult", taskRefFromRecord(record, scope));
+    }
+    return toTaskView(record);
   }
-  async getByIdempotencyKey(idempotencyKey) {
-    const record = await this.registry.getByIdempotencyKey(idempotencyKey, currentTaskOwner());
-    if (!record) {
+  async getByIdempotencyKey(serviceOrKey, method, idempotencyKey) {
+    const runtime = currentTaskRuntime();
+    if (!runtime) {
+      const key = idempotencyKey ?? serviceOrKey;
+      const record2 = await this.registry.getByIdempotencyKey(key, currentTaskOwner());
+      if (!record2) {
+        throw new QrpcError({
+          code: QrpcErrorCode.TASK_NOT_FOUND,
+          message: `Task for idempotency key '${key}' not found.`,
+          origin: "remote"
+        });
+      }
+      return toTaskView(record2);
+    }
+    const scope = await resolveTaskScopeForCall(runtime.call, runtime);
+    let record;
+    if (method !== void 0 && idempotencyKey !== void 0) {
+      record = await this.registry.getByIdempotencyKeyScoped(
+        scope,
+        serviceOrKey,
+        method,
+        idempotencyKey
+      );
+    } else if (method === void 0 && idempotencyKey === void 0) {
+      const matches = await this.registry.findByIdempotencyKeyScoped(scope, serviceOrKey);
+      if (matches.length > 1) {
+        throw new QrpcError({
+          code: QrpcErrorCode.INVALID_REQUEST,
+          message: "Ambiguous task lookup: specify service and method.",
+          origin: "remote"
+        });
+      }
+      record = matches[0];
+    } else {
       throw new QrpcError({
-        code: QrpcErrorCode.TASK_NOT_FOUND,
-        message: `Task for idempotency key '${idempotencyKey}' not found.`,
+        code: QrpcErrorCode.INVALID_REQUEST,
+        message: "Task lookup requires service, method and idempotency key.",
         origin: "remote"
       });
     }
-    return record;
+    if (!record) {
+      throw new QrpcError({
+        code: QrpcErrorCode.TASK_NOT_FOUND,
+        message: `Task for idempotency key '${idempotencyKey ?? serviceOrKey}' not found.`,
+        origin: "remote"
+      });
+    }
+    await authorizeTaskForCall(runtime.call, runtime, "getByKey", taskRefFromRecord(record, scope));
+    if (this.registry.isTaskExpired(record)) {
+      throw taskExpired(record.taskId);
+    }
+    if (isTerminal(record.status)) {
+      await authorizeTaskForCall(runtime.call, runtime, "readResult", taskRefFromRecord(record, scope));
+    }
+    return toTaskView(record);
   }
   async cancel(taskId) {
-    return this.registry.cancel(taskId, currentTaskOwner());
+    const runtime = currentTaskRuntime();
+    if (!runtime) {
+      return toTaskView(await this.registry.cancel(taskId, currentTaskOwner()));
+    }
+    const scope = await resolveTaskScopeForCall(runtime.call, runtime);
+    const record = await this.registry.getScoped(scope, taskId);
+    if (!record) {
+      throw taskNotFound(taskId);
+    }
+    await authorizeTaskForCall(runtime.call, runtime, "cancel", taskRefFromRecord(record, scope));
+    if (this.registry.isTaskExpired(record)) {
+      throw taskExpired(taskId);
+    }
+    return toTaskView(await this.registry.cancelScoped(scope, taskId));
   }
   async wait(taskId, timeoutMs) {
-    return this.registry.wait(taskId, timeoutMs);
+    const runtime = currentTaskRuntime();
+    if (!runtime) {
+      return toTaskView(await this.registry.wait(taskId, timeoutMs, currentTaskOwner()));
+    }
+    const scope = await resolveTaskScopeForCall(runtime.call, runtime);
+    const record = await this.registry.getScoped(scope, taskId);
+    if (!record) {
+      throw taskNotFound(taskId);
+    }
+    await authorizeTaskForCall(runtime.call, runtime, "wait", taskRefFromRecord(record, scope));
+    if (this.registry.isTaskExpired(record)) {
+      throw taskExpired(taskId);
+    }
+    const waited = await this.registry.waitScoped(scope, taskId, timeoutMs);
+    if (this.registry.isTaskExpired(waited)) {
+      await authorizeTaskForCall(runtime.call, runtime, "readResult", taskRefFromRecord(waited, scope));
+      throw taskExpired(taskId);
+    }
+    await authorizeTaskForCall(runtime.call, runtime, "readResult", taskRefFromRecord(waited, scope));
+    return toTaskView(waited);
   }
 };
 
@@ -1178,343 +2651,6 @@ var DummyProtocol = class {
   async send(obj) {
     return await this.cb(obj);
   }
-};
-
-// src/utils/binaryCodec.ts
-var binaryCodec_exports = {};
-__export(binaryCodec_exports, {
-  BINARY_PLACEHOLDER_PREFIX: () => BINARY_PLACEHOLDER_PREFIX,
-  extractBinary: () => extractBinary,
-  isBinaryData: () => isBinaryData,
-  isBinaryPlaceholder: () => isBinaryPlaceholder,
-  restoreBinary: () => restoreBinary,
-  toBlob: () => toBlob
-});
-var BINARY_PLACEHOLDER_PREFIX = "__qrpc_binary_data_id_";
-var HOST_LITTLE_ENDIAN = (() => {
-  const buffer = new ArrayBuffer(2);
-  new DataView(buffer).setUint16(0, 1, true);
-  return new Uint8Array(buffer)[0] === 1;
-})();
-var typedArrayCtors = {};
-var registerTypedArray = (name, ctor) => {
-  if (typeof ctor !== "undefined") {
-    typedArrayCtors[name] = ctor;
-  }
-};
-registerTypedArray("Int8Array", typeof Int8Array !== "undefined" ? Int8Array : void 0);
-registerTypedArray("Uint8Array", typeof Uint8Array !== "undefined" ? Uint8Array : void 0);
-registerTypedArray("Uint8ClampedArray", typeof Uint8ClampedArray !== "undefined" ? Uint8ClampedArray : void 0);
-registerTypedArray("Int16Array", typeof Int16Array !== "undefined" ? Int16Array : void 0);
-registerTypedArray("Uint16Array", typeof Uint16Array !== "undefined" ? Uint16Array : void 0);
-registerTypedArray("Int32Array", typeof Int32Array !== "undefined" ? Int32Array : void 0);
-registerTypedArray("Uint32Array", typeof Uint32Array !== "undefined" ? Uint32Array : void 0);
-registerTypedArray("Float32Array", typeof Float32Array !== "undefined" ? Float32Array : void 0);
-registerTypedArray("Float64Array", typeof Float64Array !== "undefined" ? Float64Array : void 0);
-registerTypedArray("BigInt64Array", typeof BigInt64Array !== "undefined" ? BigInt64Array : void 0);
-registerTypedArray("BigUint64Array", typeof BigUint64Array !== "undefined" ? BigUint64Array : void 0);
-var tagName = (value) => {
-  const tag = Object.prototype.toString.call(value);
-  const match = /^\[object (.+)\]$/.exec(tag);
-  return match ? match[1] : value?.constructor?.name ?? "Uint8Array";
-};
-var describeBinary = (value) => {
-  if (typeof Buffer !== "undefined" && Buffer.isBuffer(value)) {
-    return { type: "Buffer", length: value.byteLength };
-  }
-  if (value instanceof ArrayBuffer) {
-    return { type: "ArrayBuffer", length: value.byteLength };
-  }
-  if (value instanceof DataView) {
-    return { type: "DataView", length: value.byteLength };
-  }
-  if (ArrayBuffer.isView(value)) {
-    const view = value;
-    const type = tagName(value);
-    const bytesPerElement = view.BYTES_PER_ELEMENT || 1;
-    const elementCount = typeof view.length === "number" ? view.length : Math.floor(value.byteLength / bytesPerElement);
-    return {
-      type,
-      length: value.byteLength,
-      elementCount,
-      littleEndian: HOST_LITTLE_ENDIAN
-    };
-  }
-  if (typeof Blob !== "undefined" && value instanceof Blob) {
-    const isFile = typeof File !== "undefined" && value instanceof File;
-    return {
-      type: isFile ? "File" : "Blob",
-      length: value.size,
-      name: isFile ? value.name : void 0,
-      mime: value.type || void 0
-    };
-  }
-  return { type: "Uint8Array", length: 0 };
-};
-var isBinaryData = (value) => {
-  if (value === null || value === void 0) {
-    return false;
-  }
-  if (value instanceof ArrayBuffer) {
-    return true;
-  }
-  if (ArrayBuffer.isView(value)) {
-    return true;
-  }
-  if (typeof Blob !== "undefined" && value instanceof Blob) {
-    return true;
-  }
-  return false;
-};
-var isBinaryPlaceholder = (value) => {
-  return typeof value === "string" && value.startsWith(BINARY_PLACEHOLDER_PREFIX);
-};
-var isPlainObject = (value) => {
-  if (value === null || typeof value !== "object") {
-    return false;
-  }
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-};
-var assignOwn = (target, key, value) => {
-  Object.defineProperty(target, key, {
-    value,
-    enumerable: true,
-    configurable: true,
-    writable: true
-  });
-};
-var isPassthroughObject = (value) => {
-  return value instanceof Date || value instanceof RegExp || value instanceof Error || typeof value.toJSON === "function";
-};
-var MAP_TAG = "__qrpc_encoded_map__";
-var SET_TAG = "__qrpc_encoded_set__";
-var walkExtract = (value, binaries, seen) => {
-  if (isBinaryData(value)) {
-    const id = `${BINARY_PLACEHOLDER_PREFIX}${getUniqueID()}`;
-    binaries.push({ id, data: value, meta: describeBinary(value) });
-    return id;
-  }
-  if (Array.isArray(value)) {
-    if (seen.has(value)) {
-      throw new Error("Cannot serialize a circular structure.");
-    }
-    seen.add(value);
-    const out = value.map((v) => walkExtract(v, binaries, seen));
-    seen.delete(value);
-    return out;
-  }
-  if (value instanceof Map) {
-    if (seen.has(value)) {
-      throw new Error("Cannot serialize a circular structure.");
-    }
-    seen.add(value);
-    const entries = [...value.entries()].map(([key, item]) => [
-      walkExtract(key, binaries, seen),
-      walkExtract(item, binaries, seen)
-    ]);
-    seen.delete(value);
-    return { [MAP_TAG]: entries };
-  }
-  if (value instanceof Set) {
-    if (seen.has(value)) {
-      throw new Error("Cannot serialize a circular structure.");
-    }
-    seen.add(value);
-    const values = [...value.values()].map((item) => walkExtract(item, binaries, seen));
-    seen.delete(value);
-    return { [SET_TAG]: values };
-  }
-  if (value !== null && typeof value === "object" && !isPassthroughObject(value)) {
-    if (seen.has(value)) {
-      throw new Error("Cannot serialize a circular structure.");
-    }
-    seen.add(value);
-    const out = {};
-    for (const key of Object.keys(value)) {
-      assignOwn(out, key, walkExtract(value[key], binaries, seen));
-    }
-    seen.delete(value);
-    return out;
-  }
-  return value;
-};
-var requiresTransform = (value, seen) => {
-  if (isBinaryData(value)) {
-    return true;
-  }
-  if (Array.isArray(value)) {
-    if (seen.has(value)) {
-      throw new Error("Cannot serialize a circular structure.");
-    }
-    seen.add(value);
-    let result = false;
-    for (const item of value) {
-      if (requiresTransform(item, seen)) {
-        result = true;
-        break;
-      }
-    }
-    seen.delete(value);
-    return result;
-  }
-  if (value instanceof Map || value instanceof Set) {
-    return true;
-  }
-  if (value !== null && typeof value === "object" && !isPassthroughObject(value)) {
-    if (seen.has(value)) {
-      throw new Error("Cannot serialize a circular structure.");
-    }
-    seen.add(value);
-    let result = false;
-    for (const key of Object.keys(value)) {
-      if (requiresTransform(value[key], seen)) {
-        result = true;
-        break;
-      }
-    }
-    seen.delete(value);
-    return result;
-  }
-  return false;
-};
-var extractBinary = (input) => {
-  if (!requiresTransform(input, /* @__PURE__ */ new WeakSet())) {
-    return { payload: input, binaries: [] };
-  }
-  const binaries = [];
-  const payload = walkExtract(input, binaries, /* @__PURE__ */ new WeakSet());
-  return { payload, binaries };
-};
-var swapBytes = (bytes, elementSize) => {
-  if (elementSize <= 1) {
-    return bytes;
-  }
-  const out = new Uint8Array(bytes);
-  for (let i = 0; i + elementSize <= out.length; i += elementSize) {
-    for (let a = 0, b = elementSize - 1; a < b; a++, b--) {
-      const tmp = out[i + a];
-      out[i + a] = out[i + b];
-      out[i + b] = tmp;
-    }
-  }
-  return out;
-};
-var asBytes = (data) => {
-  if (data instanceof Uint8Array) {
-    return data;
-  }
-  if (data instanceof ArrayBuffer) {
-    return new Uint8Array(data);
-  }
-  if (ArrayBuffer.isView(data)) {
-    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-  }
-  return void 0;
-};
-var materializeBinary = (data, meta) => {
-  if (!meta) {
-    return data;
-  }
-  const bytes = asBytes(data);
-  if (!bytes) {
-    return data;
-  }
-  switch (meta.type) {
-    case "ArrayBuffer":
-      return new Uint8Array(bytes).buffer;
-    case "DataView": {
-      const copy = new Uint8Array(bytes);
-      return new DataView(copy.buffer);
-    }
-    case "Buffer":
-      return typeof Buffer !== "undefined" ? Buffer.from(bytes) : bytes;
-    case "Blob":
-    case "File": {
-      if (typeof Blob === "undefined") {
-        return bytes;
-      }
-      const blob = new Blob([bytes], meta.mime ? { type: meta.mime } : void 0);
-      if (meta.type === "File" && typeof File !== "undefined") {
-        try {
-          return new File([bytes], meta.name ?? "blob", meta.mime ? { type: meta.mime } : void 0);
-        } catch (e) {
-          return blob;
-        }
-      }
-      return blob;
-    }
-    default: {
-      const Ctor = typedArrayCtors[meta.type];
-      if (!Ctor) {
-        return bytes;
-      }
-      const bytesPerElement = Ctor.BYTES_PER_ELEMENT || 1;
-      const elementCount = meta.elementCount ?? Math.floor(bytes.byteLength / bytesPerElement);
-      let source = bytes;
-      if (bytesPerElement > 1 && meta.littleEndian !== void 0 && meta.littleEndian !== HOST_LITTLE_ENDIAN) {
-        source = swapBytes(bytes, bytesPerElement);
-      }
-      const copy = new Uint8Array(source);
-      return new Ctor(copy.buffer, 0, elementCount);
-    }
-  }
-};
-var toBinaryMap = (binaries) => {
-  if (binaries instanceof Map) {
-    return binaries;
-  }
-  const map = /* @__PURE__ */ new Map();
-  for (const item of binaries) {
-    if (item && item.id !== void 0) {
-      map.set(item.id, item);
-    }
-  }
-  return map;
-};
-var walkRestore = (value, binaries) => {
-  if (isBinaryPlaceholder(value)) {
-    const item = binaries.get(value);
-    return item ? materializeBinary(item.data, item.meta) : value;
-  }
-  if (Array.isArray(value)) {
-    return value.map((v) => walkRestore(v, binaries));
-  }
-  if (isPlainObject(value)) {
-    const keys = Object.keys(value);
-    if (keys.length === 1 && keys[0] === MAP_TAG) {
-      const entries = value[MAP_TAG];
-      return new Map(entries.map(([key, item]) => [
-        walkRestore(key, binaries),
-        walkRestore(item, binaries)
-      ]));
-    }
-    if (keys.length === 1 && keys[0] === SET_TAG) {
-      const values = value[SET_TAG];
-      return new Set(values.map((item) => walkRestore(item, binaries)));
-    }
-    const out = {};
-    for (const key of keys) {
-      assignOwn(out, key, walkRestore(value[key], binaries));
-    }
-    return out;
-  }
-  return value;
-};
-var restoreBinary = (payload, binaries) => {
-  return walkRestore(payload, toBinaryMap(binaries));
-};
-var toBlob = (data) => {
-  if (typeof Blob !== "undefined" && data instanceof Blob) {
-    return data;
-  }
-  if (data instanceof ArrayBuffer) {
-    return new Blob([data]);
-  }
-  if (ArrayBuffer.isView(data)) {
-    return new Blob([data]);
-  }
-  return new Blob([data]);
 };
 
 // src/local-channel/fetch.ts
@@ -2570,162 +3706,6 @@ __export(remote_channel_exports, {
   rpcErrorResponse: () => rpcErrorResponse
 });
 
-// src/policy.ts
-var DEFAULT_POLICY_TIMEOUT_MS = 1e4;
-var DEFAULT_AFTER_CALL_TIMEOUT_MS = 1e3;
-var assertFunction = (value, name) => {
-  if (typeof value !== "function") {
-    throw new Error(`${name} must be a function.`);
-  }
-};
-var validateDuration = (value, name, fallback) => {
-  if (value === void 0) {
-    return fallback;
-  }
-  if (!Number.isFinite(value) || value < 0) {
-    throw new Error(`${name} must be a non-negative finite number.`);
-  }
-  return value;
-};
-var validateDispatcherSupport = (dispatcher) => {
-  const candidate = dispatcher;
-  if (typeof candidate.validatePolicySupport === "function") {
-    candidate.validatePolicySupport();
-    return;
-  }
-  if (typeof candidate.resolveRoute !== "function") {
-    throw new Error("Protected mode requires dispatcher.resolveRoute() or a route adapter.");
-  }
-};
-var validatePolicyOptions = (options, dispatcher) => {
-  const mode = options.policyMode ?? "disabled";
-  if (mode !== "disabled" && mode !== "required") {
-    throw new Error(`Unsupported policyMode '${String(mode)}'.`);
-  }
-  const hasPolicy = options.policy !== void 0;
-  const hasTaskPolicy = options.taskPolicy !== void 0;
-  if (mode === "required" || hasPolicy || hasTaskPolicy) {
-    if (!hasPolicy || !hasTaskPolicy) {
-      throw new Error("Protected mode requires both policy and taskPolicy.");
-    }
-    const policy = options.policy;
-    assertFunction(policy.resolveContext, "policy.resolveContext");
-    assertFunction(policy.beforeCall, "policy.beforeCall");
-    if (policy.afterCall !== void 0) {
-      assertFunction(policy.afterCall, "policy.afterCall");
-    }
-    if (policy.mapLegacyUser !== void 0) {
-      assertFunction(policy.mapLegacyUser, "policy.mapLegacyUser");
-    }
-    const taskPolicy = options.taskPolicy;
-    assertFunction(taskPolicy.getTaskScope, "taskPolicy.getTaskScope");
-    assertFunction(taskPolicy.authorizeTask, "taskPolicy.authorizeTask");
-    if (taskPolicy.getTaskResourceId !== void 0) {
-      assertFunction(taskPolicy.getTaskResourceId, "taskPolicy.getTaskResourceId");
-    }
-    if (dispatcher) {
-      validateDispatcherSupport(dispatcher);
-    }
-  }
-  return {
-    enabled: hasPolicy && hasTaskPolicy,
-    timeoutMs: validateDuration(options.policyTimeoutMs, "policyTimeoutMs", DEFAULT_POLICY_TIMEOUT_MS),
-    afterCallTimeoutMs: validateDuration(
-      options.afterCallTimeoutMs,
-      "afterCallTimeoutMs",
-      DEFAULT_AFTER_CALL_TIMEOUT_MS
-    )
-  };
-};
-var cloneAndFreeze = (value, seen) => {
-  if (value === null || typeof value !== "object") {
-    return value;
-  }
-  if (seen.has(value)) {
-    return seen.get(value);
-  }
-  if (value instanceof Date) {
-    return new Date(value.getTime());
-  }
-  const isArray = Array.isArray(value);
-  const proto = Object.getPrototypeOf(value);
-  if (!isArray && proto !== Object.prototype && proto !== null) {
-    return value;
-  }
-  const out = isArray ? [] : {};
-  seen.set(value, out);
-  for (const key of Object.keys(value)) {
-    Object.defineProperty(out, key, {
-      value: cloneAndFreeze(value[key], seen),
-      enumerable: true,
-      configurable: true,
-      writable: true
-    });
-  }
-  return Object.freeze(out);
-};
-var snapshotContext = (value) => {
-  if (value === null || typeof value !== "object") {
-    return value;
-  }
-  return cloneAndFreeze(value, /* @__PURE__ */ new WeakMap());
-};
-var buildPolicyCall = (call, context, kind, args) => {
-  const view = {
-    requestId: call.requestId,
-    service: call.service,
-    method: call.method,
-    transport: call.transport,
-    taskId: call.taskId,
-    idempotencyKey: call.idempotencyKey,
-    deadline: call.deadline,
-    signal: call.signal,
-    meta: call.meta ? Object.freeze({ ...call.meta }) : void 0,
-    user: call.user,
-    startedAt: call.startedAt,
-    context,
-    kind,
-    args: Object.freeze([...args])
-  };
-  return Object.freeze(view);
-};
-var runPolicyHook = (label, timeoutMs, invoke) => {
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    let timer;
-    const finish = (callback) => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      if (timer !== void 0) {
-        clearTimeout(timer);
-      }
-      callback();
-    };
-    if (timeoutMs > 0) {
-      timer = setTimeout(() => {
-        finish(() => reject(new QrpcError({
-          code: QrpcErrorCode.TIMEOUT,
-          message: `Policy ${label} timed out.`,
-          origin: "remote"
-        })));
-      }, timeoutMs);
-    }
-    let result;
-    try {
-      result = invoke();
-    } catch (e) {
-      finish(() => reject(e));
-      return;
-    }
-    Promise.resolve(result).then(
-      (value) => finish(() => resolve(value)),
-      (error) => finish(() => reject(error))
-    );
-  });
-};
-
 // src/remote-channel/dispatch.ts
 var rpcErrorResponse = (e, errMsg = "Error occours when handling request data.") => {
   if (e instanceof QrpcError) {
@@ -2843,6 +3823,14 @@ var dispatchCall = async (qrpcServer, request, options = {}) => {
         callable: true
       };
     }
+    const taskRequested = options.idempotencyKey !== void 0 || options.taskId !== void 0 || options.meta?.task === true;
+    const isTaskServiceRoute = !!route?.found && route.service === QRPC_TASK_SERVICE;
+    if (!response && isTaskServiceRoute && taskRequested) {
+      response = safeError(
+        QrpcErrorCode.INVALID_REQUEST,
+        "Task management calls cannot create nested tasks."
+      );
+    }
     if (!response && policyEnabled) {
       const policy = options.policy;
       const input = options.policyInput !== void 0 ? options.policyInput : {
@@ -2875,6 +3863,10 @@ var dispatchCall = async (qrpcServer, request, options = {}) => {
         } else {
           call.user = void 0;
         }
+        setCallPolicyRuntime(call, {
+          taskPolicy: options.taskPolicy,
+          timeoutMs: policyTimeoutMs
+        });
         beforeCallView = buildPolicyCall(call, contextSnapshot, kind, args);
       } catch (e) {
         response = policyErrorResponse(e, "resolveContext");
@@ -2905,7 +3897,7 @@ var dispatchCall = async (qrpcServer, request, options = {}) => {
           return rpcErrorResponse(e);
         }
       };
-      const useTask = kind === "call" && !!options.taskRegistry && (options.idempotencyKey !== void 0 || options.taskId !== void 0 || options.meta?.task === true);
+      const useTask = kind === "call" && !isTaskServiceRoute && !!options.taskRegistry && taskRequested;
       try {
         response = useTask ? await options.taskRegistry.execute(request, call, execute) : await execute();
       } catch (e) {

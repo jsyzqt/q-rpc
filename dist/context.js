@@ -1,8 +1,9 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.isCallReplayed = exports.markCallReplayed = exports.isQrpcCallContext = exports.markCallContext = void 0;
+exports.getCallPolicyRuntime = exports.setCallPolicyRuntime = exports.isCallReplayed = exports.markCallReplayed = exports.isQrpcCallContext = exports.markCallContext = void 0;
 const CALL_CONTEXT_MARKER = Symbol('qrpc.callContext');
 const CALL_REPLAYED_MARKER = Symbol('qrpc.callReplayed');
+const CALL_POLICY_RUNTIME_MARKER = Symbol('qrpc.callPolicyRuntime');
 /** Mark a structured call context so parseMethod can separate it from business args. */
 const markCallContext = (context) => {
     Object.defineProperty(context, CALL_CONTEXT_MARKER, {
@@ -31,4 +32,17 @@ const isCallReplayed = (context) => {
     return !!context && context[CALL_REPLAYED_MARKER] === true;
 };
 exports.isCallReplayed = isCallReplayed;
+/** Attach the per-request policy runtime used by task operations. */
+const setCallPolicyRuntime = (context, runtime) => {
+    Object.defineProperty(context, CALL_POLICY_RUNTIME_MARKER, {
+        value: runtime,
+        enumerable: false,
+        configurable: true,
+    });
+};
+exports.setCallPolicyRuntime = setCallPolicyRuntime;
+const getCallPolicyRuntime = (context) => {
+    return context ? context[CALL_POLICY_RUNTIME_MARKER] : undefined;
+};
+exports.getCallPolicyRuntime = getCallPolicyRuntime;
 //# sourceMappingURL=context.js.map

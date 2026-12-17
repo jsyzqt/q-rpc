@@ -275,7 +275,8 @@ built-in task service is exposed under `QRPC_TASK_SERVICE`:
 
 ```ts
 import {
-    qRPCServer, QrpcServiceRegistry, QrpcTaskRegistry, QrpcTaskService, QRPC_TASK_SERVICE,
+    qRPCServer, QrpcServiceRegistry, QrpcTaskRegistry, QrpcTaskService,
+    InMemoryTaskStore, QRPC_TASK_SERVICE,
 } from '@jsyzqt/q-rpc/server';
 
 const tasks = new QrpcTaskRegistry(); // or { store, idGenerator } for multi-instance
@@ -298,13 +299,56 @@ const task = await client.tasks().getByIdempotencyKey('calibration-42');
 await client.tasks().cancel(task.taskId);
 ```
 
+With a configured `ServerPolicy`/`TaskPolicy` (protected mode), task storage
+is scoped by the server-derived scope and idempotency lookups include the
+original service and method:
+
+```ts
+const tasks = new QrpcTaskRegistry({
+    // InMemoryTaskStore implements both the legacy and scoped store contracts.
+    scopedStore: new InMemoryTaskStore(),
+});
+
+const registry = new QrpcServiceRegistry()
+    .register('math', new qRPCServer(new MathService()))
+    .register(QRPC_TASK_SERVICE, new QrpcTaskService(tasks));
+
+const transport = new QrpcWsServer(registry, {
+    server: httpServer,
+    taskRegistry: tasks,
+    policy,
+    taskPolicy,
+    policyMode: 'required',
+});
+
+// Protected query: service + method + idempotency key.
+const task = await client.tasks().getByIdempotencyKey('math', 'calibrate', 'calibration-42');
+```
+
 - `QrpcTaskStore` and `QrpcTaskIdGenerator` are pluggable for multi-instance
   deployments (for example a Redis-backed store plus a shared id generator).
   The built-in `InMemoryTaskStore` is single-process only.
+- In protected mode `QrpcScopedTaskStore` stores tasks under `[scope, taskId]`
+  and idempotency entries under `[scope, service, method, key]`; `begin` is
+  atomic and updates use optimistic version/status checks. Cross-scope records
+  are reported as `TASK_NOT_FOUND`.
+- The built-in task service returns a sanitized `QrpcTaskView`; internal
+  scope, digest, version, owner and unfiltered `meta` fields are not returned.
+- Querying by idempotency key with one argument is supported for compatibility.
+  In protected mode it is only accepted when the key is unique in the caller's
+  scope; otherwise provide `service`, `method` and `key` explicitly, or an
+  ambiguity error is returned.
 - Cancellation is cooperative: business methods read
   `getRpcCallContext()?.signal` and abort cleanly.
 - Task records retain their terminal result for `taskTtlMs` so retries can
   replay without executing the method again.
+
+**Migration notes:** existing unscoped task records are not automatically
+assigned to a protected scope; reconcile or export them offline before switching
+a deployment to protected mode. Protected mode never trusts client
+`meta.owner` and rejects client-chosen task IDs that do not already exist in the
+caller's scope. Same-scope idempotency-key reuse with different parameters or a
+different route returns `IDEMPOTENCY_CONFLICT` (HTTP 409).
 
 ```ts
 import { getRpcCallContext } from '@jsyzqt/q-rpc/server';

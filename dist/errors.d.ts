@@ -18,6 +18,7 @@ export declare const QrpcErrorCode: {
     readonly TASK_EXPIRED: 1007;
     readonly TASK_NOT_CANCELLABLE: 1008;
     readonly TASK_IN_PROGRESS: 1009;
+    readonly IDEMPOTENCY_CONFLICT: 1010;
     readonly UNAUTHORIZED: 2000;
     readonly FORBIDDEN: 2001;
     readonly TIMEOUT: 3000;
