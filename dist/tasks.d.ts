@@ -1,7 +1,7 @@
-import { QrpcCallContext, rpcRequest, rpcResponse } from './interfaces';
-import { QrpcErrorInfo } from './errors';
+import { QrpcAbortSignalLike, QrpcCallContext, rpcRequest, rpcResponse } from './interfaces';
+import { QrpcError, QrpcErrorInfo } from './errors';
 export declare const QRPC_TASK_SERVICE = "__qrpc_task";
-export type QrpcTaskStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled' | 'expired';
+export type QrpcTaskStatus = 'queued' | 'running' | 'cancelling' | 'succeeded' | 'failed' | 'cancelled' | 'unknown' | 'expired';
 export interface QrpcTaskRecord {
     taskId: string;
     idempotencyKey?: string;
@@ -10,7 +10,16 @@ export interface QrpcTaskRecord {
     status: QrpcTaskStatus;
     createdAt: number;
     updatedAt: number;
+    /** Legacy compatibility expiry (equals resultExpiresAt for scoped terminal tasks). */
     expiresAt?: number;
+    /** When the result/error body expires and reads return TASK_EXPIRED. */
+    resultExpiresAt?: number;
+    /** When the idempotency index entry is released. */
+    idempotencyExpiresAt?: number;
+    /** Time the task entered cancelling (for audit/state machine). */
+    cancelRequestedAt?: number;
+    /** Time cancellation was confirmed and the task entered cancelled. */
+    cancelledAt?: number;
     result?: any;
     error?: QrpcErrorInfo;
     meta?: Record<string, any>;
@@ -22,6 +31,20 @@ export interface QrpcTaskRecord {
     /** Versioned argument digest (internal; removed from public task DTOs). */
     digest?: QrpcTaskDigest;
 }
+/** Thrown by a business executor when device/operation state cannot be confirmed. */
+export declare class QrpcTaskUnknownError extends QrpcError {
+    constructor(message?: string);
+}
+export interface QrpcTaskCancelResult {
+    readonly accepted: boolean;
+    readonly taskId: string;
+    readonly status: QrpcTaskStatus;
+}
+export interface QrpcTaskUnknownResolution {
+    readonly status: 'succeeded' | 'failed' | 'cancelled';
+    readonly result?: any;
+    readonly error?: QrpcErrorInfo;
+}
 /** Public, sanitized task representation returned by the built-in task service. */
 export interface QrpcTaskView {
     taskId: string;
@@ -31,6 +54,10 @@ export interface QrpcTaskView {
     createdAt: number;
     updatedAt: number;
     expiresAt?: number;
+    resultExpiresAt?: number;
+    idempotencyExpiresAt?: number;
+    cancelRequestedAt?: number;
+    cancelledAt?: number;
     resourceId?: string;
     result?: any;
     error?: QrpcErrorInfo;
@@ -133,8 +160,14 @@ export interface QrpcTaskRegistryOptions {
     /** Optional Phase 2 scoped store; InMemoryTaskStore implements both contracts. */
     scopedStore?: QrpcScopedTaskStore;
     idGenerator?: QrpcTaskIdGenerator;
-    /** How long terminal task records are retained for status/replay. Default 5 min. */
+    /** Legacy TTL option mapped to both result and idempotency retention. Default 5 min. */
     taskTtlMs?: number;
+    /** Starts when execution begins; asks cooperative stop and keeps a pending state. */
+    executionTimeoutMs?: number;
+    /** Starts when a task enters an explicit terminal state; deletes result/error body. */
+    resultRetentionMs?: number;
+    /** Starts when a task enters an explicit terminal state; releases idempotency index. */
+    idempotencyRetentionMs?: number;
     /** Max time to wait for an existing running task. Default 30s. */
     defaultWaitTimeoutMs?: number;
     /** Poll interval while waiting on external stores. Default 25ms. */
@@ -150,16 +183,20 @@ export declare class QrpcTaskRegistry {
     private readonly store;
     private readonly scopedStore?;
     private readonly idGenerator;
-    private readonly taskTtlMs;
+    private readonly executionTimeoutMs;
+    private readonly resultRetentionMs;
+    private readonly idempotencyRetentionMs;
     private readonly defaultWaitTimeoutMs;
     private readonly pollIntervalMs;
     private readonly clock;
     private readonly inflight;
     constructor(options?: QrpcTaskRegistryOptions);
     private now;
+    private retentionPatch;
     get taskStore(): QrpcTaskStore;
     get scopedTaskStore(): QrpcScopedTaskStore | undefined;
     isTaskExpired(record: QrpcTaskRecord): boolean;
+    isIdempotencyExpired(record: QrpcTaskRecord): boolean;
     private inflightKey;
     execute(request: rpcRequest, call: QrpcCallContext, executor: () => Promise<rpcResponse>): Promise<rpcResponse>;
     private executeLegacy;
@@ -168,16 +205,20 @@ export declare class QrpcTaskRegistry {
     private replayOrWaitScoped;
     private waitTimeout;
     private finish;
-    private finishScoped;
+    private finalizeScoped;
     get(taskId: string, owner?: string): Promise<QrpcTaskRecord | undefined>;
     getByIdempotencyKey(key: string, owner?: string): Promise<QrpcTaskRecord | undefined>;
     getScoped(scope: string, taskId: string): Promise<QrpcTaskRecord | undefined>;
     getByIdempotencyKeyScoped(scope: string, service: string, method: string, idempotencyKey: string): Promise<QrpcTaskRecord | undefined>;
     findByIdempotencyKeyScoped(scope: string, idempotencyKey: string): Promise<QrpcTaskRecord[]>;
     cancel(taskId: string, owner?: string): Promise<QrpcTaskRecord>;
+    requestCancel(taskId: string, owner?: string): Promise<QrpcTaskCancelResult>;
     cancelScoped(scope: string, taskId: string): Promise<QrpcTaskRecord>;
+    requestCancelScoped(scope: string, taskId: string): Promise<QrpcTaskCancelResult>;
+    resolveUnknownScoped(scope: string, taskId: string, resolution: QrpcTaskUnknownResolution): Promise<QrpcTaskRecord>;
+    resolveUnknown(taskId: string, resolution: QrpcTaskUnknownResolution, owner?: string): Promise<QrpcTaskRecord>;
     wait(taskId: string, timeoutMs?: number, owner?: string): Promise<QrpcTaskRecord>;
-    waitScoped(scope: string, taskId: string, timeoutMs?: number): Promise<QrpcTaskRecord>;
+    waitScoped(scope: string, taskId: string, timeoutMs?: number, signal?: QrpcAbortSignalLike): Promise<QrpcTaskRecord>;
     private checkOwner;
 }
 /** Built-in task service, register it under {@link QRPC_TASK_SERVICE}. */
@@ -187,6 +228,7 @@ export declare class QrpcTaskService {
     get(taskId: string): Promise<QrpcTaskView>;
     getByIdempotencyKey(serviceOrKey: string, method?: string, idempotencyKey?: string): Promise<QrpcTaskView>;
     cancel(taskId: string): Promise<QrpcTaskView>;
+    requestCancel(taskId: string): Promise<QrpcTaskCancelResult>;
     wait(taskId: string, timeoutMs?: number): Promise<QrpcTaskView>;
 }
 //# sourceMappingURL=tasks.d.ts.map

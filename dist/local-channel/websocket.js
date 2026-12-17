@@ -100,6 +100,7 @@ class WebSocketChannel {
             method: req.method,
             args: req.args,
             meta: Object.keys(meta).length > 0 ? meta : undefined,
+            capabilities: [wsProtocol_1.QRPC_CANCEL_CANCELLING_CAPABILITY],
         };
         const frame = await (0, wsFrame_1.encodeFrame)(message);
         return new Promise((resolve, reject) => {
@@ -175,8 +176,12 @@ class WebSocketChannel {
         };
         await this.sendRaw(message);
     }
-    /** Request cooperative cancellation and await the server's ack. */
+    /** Request cooperative cancellation and await the final server ack. */
     async cancel(id, reason) {
+        const existingWaiter = this.cancelWaiters.get(id);
+        if (existingWaiter) {
+            return existingWaiter.promise;
+        }
         await this.ensureOpen();
         const message = {
             v: wsProtocol_1.QRPC_PROTOCOL_VERSION,
@@ -185,19 +190,29 @@ class WebSocketChannel {
             reason,
         };
         const frame = await (0, wsFrame_1.encodeFrame)(message);
+        let resolveWaiter;
+        let rejectWaiter;
         const waiter = new Promise((resolve, reject) => {
-            const timeout = this.requestTimeout > 0 ? this.requestTimeout : 30000;
-            const entry = { resolve, reject };
-            entry.timer = setTimeout(() => {
-                this.cancelWaiters.delete(id);
-                reject(new errors_1.QrpcError({
-                    code: errors_1.QrpcErrorCode.TIMEOUT,
-                    message: `Cancel ack timeout after ${timeout}ms.`,
-                    origin: 'transport',
-                }));
-            }, timeout);
-            this.cancelWaiters.set(id, entry);
+            resolveWaiter = resolve;
+            rejectWaiter = reject;
         });
+        const timeout = this.requestTimeout > 0 ? this.requestTimeout : 30000;
+        const entry = {
+            promise: waiter,
+            resolve: resolveWaiter,
+            reject: rejectWaiter,
+        };
+        entry.timer = setTimeout(() => {
+            if (this.cancelWaiters.get(id) === entry) {
+                this.cancelWaiters.delete(id);
+            }
+            entry.reject(new errors_1.QrpcError({
+                code: errors_1.QrpcErrorCode.TIMEOUT,
+                message: `Cancel ack timeout after ${timeout}ms.`,
+                origin: 'transport',
+            }));
+        }, timeout);
+        this.cancelWaiters.set(id, entry);
         try {
             await this.enqueueSend(async () => {
                 await this.waitForCapacity();
@@ -205,14 +220,13 @@ class WebSocketChannel {
             });
         }
         catch (e) {
-            const entry = this.cancelWaiters.get(id);
-            if (entry) {
+            if (this.cancelWaiters.get(id) === entry) {
                 if (entry.timer) {
                     clearTimeout(entry.timer);
                 }
                 this.cancelWaiters.delete(id);
-                entry.reject(e);
             }
+            entry.reject(e);
         }
         const ack = await waiter;
         const call = this.pending.get(id);
@@ -454,6 +468,24 @@ class WebSocketChannel {
                 return;
             }
             case 'cancel-ack': {
+                if (message.status === 'cancelling') {
+                    // Intermediate state: wait for the final cancel-ack.
+                    return;
+                }
+                if (message.status === 'cancelled' || message.status === 'unknown') {
+                    const call = this.pending.get(message.id);
+                    if (call) {
+                        this.pending.delete(message.id);
+                        if (call.timer) {
+                            clearTimeout(call.timer);
+                        }
+                        call.reject(new errors_1.QrpcError({
+                            code: errors_1.QrpcErrorCode.CANCELLED,
+                            message: `Call '${message.id}' cancelled.`,
+                            origin: 'local',
+                        }));
+                    }
+                }
                 const entry = this.cancelWaiters.get(message.id);
                 if (entry) {
                     if (entry.timer) {

@@ -1,4 +1,4 @@
-import { QrpcCallContext, rpcRequest, rpcResponse } from './interfaces';
+import { QrpcAbortSignalLike, QrpcCallContext, rpcRequest, rpcResponse } from './interfaces';
 import { QrpcError, QrpcErrorCode, QrpcErrorInfo } from './errors';
 import { getRpcCallContext } from './remote';
 import { getCallPolicyRuntime, markCallReplayed } from './context';
@@ -17,9 +17,11 @@ export const QRPC_TASK_SERVICE = '__qrpc_task';
 export type QrpcTaskStatus =
     | 'queued'
     | 'running'
+    | 'cancelling'
     | 'succeeded'
     | 'failed'
     | 'cancelled'
+    | 'unknown'
     | 'expired';
 
 export interface QrpcTaskRecord {
@@ -30,7 +32,16 @@ export interface QrpcTaskRecord {
     status: QrpcTaskStatus;
     createdAt: number;
     updatedAt: number;
+    /** Legacy compatibility expiry (equals resultExpiresAt for scoped terminal tasks). */
     expiresAt?: number;
+    /** When the result/error body expires and reads return TASK_EXPIRED. */
+    resultExpiresAt?: number;
+    /** When the idempotency index entry is released. */
+    idempotencyExpiresAt?: number;
+    /** Time the task entered cancelling (for audit/state machine). */
+    cancelRequestedAt?: number;
+    /** Time cancellation was confirmed and the task entered cancelled. */
+    cancelledAt?: number;
     result?: any;
     error?: QrpcErrorInfo;
     meta?: Record<string, any>;
@@ -43,6 +54,30 @@ export interface QrpcTaskRecord {
     digest?: QrpcTaskDigest;
 }
 
+/** Thrown by a business executor when device/operation state cannot be confirmed. */
+export class QrpcTaskUnknownError extends QrpcError {
+    constructor(message: string = 'Task outcome is unknown.') {
+        super({
+            code: QrpcErrorCode.TASK_STATE_UNKNOWN,
+            message,
+            origin: 'remote',
+        });
+        this.name = 'QrpcTaskUnknownError';
+    }
+}
+
+export interface QrpcTaskCancelResult {
+    readonly accepted: boolean;
+    readonly taskId: string;
+    readonly status: QrpcTaskStatus;
+}
+
+export interface QrpcTaskUnknownResolution {
+    readonly status: 'succeeded' | 'failed' | 'cancelled';
+    readonly result?: any;
+    readonly error?: QrpcErrorInfo;
+}
+
 /** Public, sanitized task representation returned by the built-in task service. */
 export interface QrpcTaskView {
     taskId: string;
@@ -52,6 +87,10 @@ export interface QrpcTaskView {
     createdAt: number;
     updatedAt: number;
     expiresAt?: number;
+    resultExpiresAt?: number;
+    idempotencyExpiresAt?: number;
+    cancelRequestedAt?: number;
+    cancelledAt?: number;
     resourceId?: string;
     result?: any;
     error?: QrpcErrorInfo;
@@ -168,6 +207,14 @@ const encodeTuple = (parts: readonly string[]): string => {
     return parts.map(part => `${part.length}:${part}`).join('|');
 };
 
+const resultDeadlineOf = (record: QrpcTaskRecord): number | undefined => {
+    return record.resultExpiresAt ?? record.expiresAt;
+};
+
+const idempotencyDeadlineOf = (record: QrpcTaskRecord): number | undefined => {
+    return record.idempotencyExpiresAt ?? record.expiresAt;
+};
+
 const hasScopedStoreMethods = (value: any): value is QrpcScopedTaskStore => {
     return !!value
         && typeof value.begin === 'function'
@@ -228,7 +275,14 @@ export class InMemoryTaskStore implements QrpcTaskStore, QrpcScopedTaskStore {
                 ? this.scopedTasks.get(existingEntry.scope)?.get(existingEntry.taskId)
                 : undefined;
             if (existing) {
-                return { status: 'existing', record: existing, digest: existing.digest };
+                const idemDeadline = idempotencyDeadlineOf(existing);
+                if (idemDeadline !== undefined && idemDeadline <= this.clock()) {
+                    this.scopedIdempotency.delete(key);
+                } else {
+                    return { status: 'existing', record: existing, digest: existing.digest };
+                }
+            } else if (existingEntry) {
+                this.scopedIdempotency.delete(key);
             }
         }
         if (!scopeTasks) {
@@ -307,7 +361,20 @@ export class InMemoryTaskStore implements QrpcTaskStore, QrpcScopedTaskStore {
 
     public findByIdempotencyKey(key: string): QrpcTaskRecord | undefined {
         const taskId = this.idempotency.get(key);
-        return taskId ? this.tasks.get(taskId) : undefined;
+        if (!taskId) {
+            return undefined;
+        }
+        const record = this.tasks.get(taskId);
+        if (!record) {
+            this.idempotency.delete(key);
+            return undefined;
+        }
+        const idemDeadline = idempotencyDeadlineOf(record);
+        if (idemDeadline !== undefined && idemDeadline <= this.clock()) {
+            this.idempotency.delete(key);
+            return undefined;
+        }
+        return record;
     }
 
     public findByIdempotency(
@@ -326,6 +393,11 @@ export class InMemoryTaskStore implements QrpcTaskStore, QrpcScopedTaskStore {
             this.scopedIdempotency.delete(key);
             return undefined;
         }
+        const idemDeadline = idempotencyDeadlineOf(record);
+        if (idemDeadline !== undefined && idemDeadline <= this.clock()) {
+            this.scopedIdempotency.delete(key);
+            return undefined;
+        }
         return { record, digest: record.digest };
     }
 
@@ -335,10 +407,16 @@ export class InMemoryTaskStore implements QrpcTaskStore, QrpcScopedTaskStore {
         if (!scopeTasks) {
             return matches;
         }
+        const now = this.clock();
         for (const record of scopeTasks.values()) {
-            if (record.idempotencyKey === idempotencyKey) {
-                matches.push({ record, digest: record.digest });
+            if (record.idempotencyKey !== idempotencyKey) {
+                continue;
             }
+            const idemDeadline = idempotencyDeadlineOf(record);
+            if (idemDeadline !== undefined && idemDeadline <= now) {
+                continue;
+            }
+            matches.push({ record, digest: record.digest });
         }
         return matches;
     }
@@ -348,9 +426,12 @@ export class InMemoryTaskStore implements QrpcTaskStore, QrpcScopedTaskStore {
         if (!record) {
             return;
         }
-        delete record.result;
-        record.updatedAt = this.clock();
-        record.version = (record.version ?? 0) + 1;
+        if (record.result !== undefined || record.error !== undefined) {
+            delete record.result;
+            delete record.error;
+            record.updatedAt = this.clock();
+            record.version = (record.version ?? 0) + 1;
+        }
     }
 
     public releaseIdempotency(
@@ -364,22 +445,33 @@ export class InMemoryTaskStore implements QrpcTaskStore, QrpcScopedTaskStore {
     }
 
     public purgeExpired(now: number = this.clock()): void {
-        for (const [taskId, record] of this.tasks) {
-            if (record.expiresAt !== undefined && record.expiresAt <= now) {
-                this.tasks.delete(taskId);
-                if (record.idempotencyKey) {
-                    this.idempotency.delete(record.idempotencyKey);
+        for (const record of this.tasks.values()) {
+            const resultDeadline = resultDeadlineOf(record);
+            if (resultDeadline !== undefined && resultDeadline <= now) {
+                if (record.result !== undefined || record.error !== undefined) {
+                    delete record.result;
+                    delete record.error;
+                    record.updatedAt = now;
+                    record.version = (record.version ?? 0) + 1;
                 }
+            }
+            const idemDeadline = idempotencyDeadlineOf(record);
+            if (idemDeadline !== undefined && idemDeadline <= now && record.idempotencyKey !== undefined) {
+                this.idempotency.delete(record.idempotencyKey);
             }
         }
+        // Scoped tasks retain a tombstone (so reads can report TASK_EXPIRED),
+        // while the result body and idempotency index are cleaned independently.
         for (const [scope, scopeTasks] of this.scopedTasks) {
-            for (const [taskId, record] of scopeTasks) {
-                if (record.expiresAt !== undefined && record.expiresAt <= now) {
-                    scopeTasks.delete(taskId);
+            for (const record of scopeTasks.values()) {
+                const resultDeadline = record.resultExpiresAt ?? record.expiresAt;
+                if (resultDeadline !== undefined && resultDeadline <= now) {
+                    this.deleteResult(scope, record.taskId);
                 }
-            }
-            if (scopeTasks.size === 0) {
-                this.scopedTasks.delete(scope);
+                const idemDeadline = record.idempotencyExpiresAt ?? record.expiresAt;
+                if (idemDeadline !== undefined && idemDeadline <= now && record.idempotencyKey !== undefined) {
+                    this.releaseIdempotency(scope, record.service, record.method, record.idempotencyKey);
+                }
             }
         }
         for (const [key, entry] of this.scopedIdempotency) {
@@ -396,8 +488,14 @@ export interface QrpcTaskRegistryOptions {
     /** Optional Phase 2 scoped store; InMemoryTaskStore implements both contracts. */
     scopedStore?: QrpcScopedTaskStore;
     idGenerator?: QrpcTaskIdGenerator;
-    /** How long terminal task records are retained for status/replay. Default 5 min. */
+    /** Legacy TTL option mapped to both result and idempotency retention. Default 5 min. */
     taskTtlMs?: number;
+    /** Starts when execution begins; asks cooperative stop and keeps a pending state. */
+    executionTimeoutMs?: number;
+    /** Starts when a task enters an explicit terminal state; deletes result/error body. */
+    resultRetentionMs?: number;
+    /** Starts when a task enters an explicit terminal state; releases idempotency index. */
+    idempotencyRetentionMs?: number;
     /** Max time to wait for an existing running task. Default 30s. */
     defaultWaitTimeoutMs?: number;
     /** Poll interval while waiting on external stores. Default 25ms. */
@@ -419,8 +517,43 @@ const isTerminal = (status: QrpcTaskStatus): boolean => {
     return status === 'succeeded'
         || status === 'failed'
         || status === 'cancelled'
+        || status === 'unknown'
         || status === 'expired';
 };
+
+/** States that start result/idempotency retention timers. `unknown` is not one of them. */
+const isExplicitTerminal = (status: QrpcTaskStatus): boolean => {
+    return status === 'succeeded'
+        || status === 'failed'
+        || status === 'cancelled';
+};
+
+const classifyExecutorResponse = (
+    response: rpcResponse,
+): 'succeeded' | 'failed' | 'cancelled' | 'unknown' => {
+    if (!response.isErr) {
+        return 'succeeded';
+    }
+    if (response.error?.code === QrpcErrorCode.CANCELLED) {
+        return 'cancelled';
+    }
+    if (response.error?.code === QrpcErrorCode.TASK_STATE_UNKNOWN) {
+        return 'unknown';
+    }
+    return 'failed';
+};
+
+const cancelledError = (): QrpcErrorInfo => ({
+    code: QrpcErrorCode.CANCELLED,
+    message: 'Task cancelled.',
+    origin: 'remote',
+});
+
+const unknownStateError = (taskId: string): QrpcError => new QrpcError({
+    code: QrpcErrorCode.TASK_STATE_UNKNOWN,
+    message: `Task '${taskId}' state is unknown and requires reconciliation.`,
+    origin: 'remote',
+});
 
 const delay = (ms: number) => new Promise<void>(resolve => {
     setTimeout(resolve, ms);
@@ -583,6 +716,18 @@ const toTaskView = (record: QrpcTaskRecord): QrpcTaskView => {
     if (record.expiresAt !== undefined) {
         view.expiresAt = record.expiresAt;
     }
+    if (record.resultExpiresAt !== undefined) {
+        view.resultExpiresAt = record.resultExpiresAt;
+    }
+    if (record.idempotencyExpiresAt !== undefined) {
+        view.idempotencyExpiresAt = record.idempotencyExpiresAt;
+    }
+    if (record.cancelRequestedAt !== undefined) {
+        view.cancelRequestedAt = record.cancelRequestedAt;
+    }
+    if (record.cancelledAt !== undefined) {
+        view.cancelledAt = record.cancelledAt;
+    }
     if (record.resourceId !== undefined) {
         view.resourceId = record.resourceId;
     }
@@ -603,11 +748,18 @@ export class QrpcTaskRegistry {
     private readonly store: QrpcTaskStore;
     private readonly scopedStore?: QrpcScopedTaskStore;
     private readonly idGenerator: QrpcTaskIdGenerator;
-    private readonly taskTtlMs: number;
+    private readonly executionTimeoutMs: number;
+    private readonly resultRetentionMs: number;
+    private readonly idempotencyRetentionMs: number;
     private readonly defaultWaitTimeoutMs: number;
     private readonly pollIntervalMs: number;
     private readonly clock: () => number;
-    private readonly inflight = new Map<string, { controller: AbortController }>();
+    private readonly inflight = new Map<string, {
+        controller: AbortController;
+        cancelRequested?: boolean;
+        timeoutRequested?: boolean;
+        managedCancel?: boolean;
+    }>();
 
     constructor(options: QrpcTaskRegistryOptions = {}) {
         this.clock = options.clock ?? (() => Date.now());
@@ -616,13 +768,41 @@ export class QrpcTaskRegistry {
         this.scopedStore = options.scopedStore
             ?? (hasScopedStoreMethods(this.store) ? this.store as unknown as QrpcScopedTaskStore : undefined);
         this.idGenerator = options.idGenerator ?? new SequentialTaskIdGenerator();
-        this.taskTtlMs = options.taskTtlMs ?? 5 * 60 * 1000;
+        const legacyTtl = options.taskTtlMs ?? 5 * 60 * 1000;
+        const resultRetentionMs = options.resultRetentionMs ?? legacyTtl;
+        const idempotencyRetentionMs = options.idempotencyRetentionMs ?? legacyTtl;
+        const executionTimeoutMs = options.executionTimeoutMs ?? 0;
+        for (const [name, value] of [
+            ['taskTtlMs', legacyTtl],
+            ['resultRetentionMs', resultRetentionMs],
+            ['idempotencyRetentionMs', idempotencyRetentionMs],
+            ['executionTimeoutMs', executionTimeoutMs],
+        ] as Array<[string, number]>) {
+            if (!Number.isFinite(value) || value < 0) {
+                throw new Error(`${name} must be a non-negative finite number.`);
+            }
+        }
+        if (idempotencyRetentionMs < resultRetentionMs) {
+            throw new Error('idempotencyRetentionMs must be greater than or equal to resultRetentionMs.');
+        }
+        this.executionTimeoutMs = executionTimeoutMs;
+        this.resultRetentionMs = resultRetentionMs;
+        this.idempotencyRetentionMs = idempotencyRetentionMs;
         this.defaultWaitTimeoutMs = options.defaultWaitTimeoutMs ?? 30000;
         this.pollIntervalMs = options.pollIntervalMs ?? 25;
     }
 
     private now(): number {
         return this.clock();
+    }
+
+    private retentionPatch(now: number): Pick<QrpcTaskRecord, 'resultExpiresAt' | 'idempotencyExpiresAt' | 'expiresAt'> {
+        const resultExpiresAt = now + this.resultRetentionMs;
+        return {
+            resultExpiresAt,
+            idempotencyExpiresAt: now + this.idempotencyRetentionMs,
+            expiresAt: resultExpiresAt,
+        };
     }
 
     public get taskStore(): QrpcTaskStore {
@@ -634,7 +814,13 @@ export class QrpcTaskRegistry {
     }
 
     public isTaskExpired(record: QrpcTaskRecord): boolean {
-        return record.expiresAt !== undefined && record.expiresAt <= this.now();
+        const deadline = resultDeadlineOf(record);
+        return deadline !== undefined && deadline <= this.now();
+    }
+
+    public isIdempotencyExpired(record: QrpcTaskRecord): boolean {
+        const deadline = idempotencyDeadlineOf(record);
+        return deadline !== undefined && deadline <= this.now();
     }
 
     private inflightKey(scope: string | undefined, taskId: string): string {
@@ -672,6 +858,13 @@ export class QrpcTaskRegistry {
 
         if (existing) {
             call.taskId = existing.taskId;
+            const deadline = resultDeadlineOf(existing);
+            if (deadline !== undefined && deadline <= now) {
+                return { isErr: true, error: { code: QrpcErrorCode.TASK_EXPIRED, message: `Task '${existing.taskId}' expired.`, origin: 'remote' } };
+            }
+            if (existing.status === 'unknown') {
+                return { isErr: true, error: unknownStateError(existing.taskId).toInfo() };
+            }
             markCallReplayed(call);
             return this.replayOrWait(existing, call);
         }
@@ -699,6 +892,13 @@ export class QrpcTaskRegistry {
         const begun = await this.store.begin(record);
         if (!begun.created) {
             call.taskId = begun.record.taskId;
+            const deadline = resultDeadlineOf(begun.record);
+            if (deadline !== undefined && deadline <= now) {
+                return { isErr: true, error: { code: QrpcErrorCode.TASK_EXPIRED, message: `Task '${begun.record.taskId}' expired.`, origin: 'remote' } };
+            }
+            if (begun.record.status === 'unknown') {
+                return { isErr: true, error: unknownStateError(begun.record.taskId).toInfo() };
+            }
             markCallReplayed(call);
             return this.replayOrWait(begun.record, call);
         }
@@ -706,7 +906,11 @@ export class QrpcTaskRegistry {
         call.taskId = record.taskId;
 
         const controller = new AbortController();
-        this.inflight.set(record.taskId, { controller });
+        const entry: { controller: AbortController; cancelRequested?: boolean; timeoutRequested?: boolean; managedCancel?: boolean } = {
+            controller,
+            managedCancel: false,
+        };
+        this.inflight.set(record.taskId, entry);
         const externalSignal = call.signal;
         if (externalSignal) {
             if (externalSignal.aborted) {
@@ -716,18 +920,37 @@ export class QrpcTaskRegistry {
             }
         }
         call.signal = controller.signal;
+        let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+        if (this.executionTimeoutMs > 0) {
+            timeoutTimer = setTimeout(() => {
+                entry.timeoutRequested = true;
+                if (!controller.signal.aborted) {
+                    controller.abort();
+                }
+            }, this.executionTimeoutMs);
+        }
 
         try {
             await this.store.update(record.taskId, { status: 'running' });
 
             const response = await executor();
 
+            if (entry.managedCancel || entry.timeoutRequested) {
+                const finalStatus = classifyExecutorResponse(response);
+                if (finalStatus === 'succeeded') {
+                    await this.finish(record.taskId, 'succeeded', { result: response.remoteReturned });
+                } else if (finalStatus === 'cancelled') {
+                    await this.finish(record.taskId, 'cancelled', { error: response.error ?? cancelledError() });
+                } else if (finalStatus === 'unknown') {
+                    await this.store.update(record.taskId, { status: 'unknown', error: response.error });
+                } else {
+                    await this.finish(record.taskId, 'failed', { error: response.error });
+                }
+                return response;
+            }
+
             if (controller.signal.aborted) {
-                const error: QrpcErrorInfo = {
-                    code: QrpcErrorCode.CANCELLED,
-                    message: 'Task cancelled.',
-                    origin: 'remote',
-                };
+                const error = cancelledError();
                 await this.finish(record.taskId, 'cancelled', { error });
                 return { isErr: true, error };
             }
@@ -746,9 +969,25 @@ export class QrpcTaskRegistry {
                     message: (e as Error)?.message ?? 'Task failed.',
                     origin: 'remote',
                 };
-            await this.finish(record.taskId, 'failed', { error });
+            if (entry.managedCancel || entry.timeoutRequested) {
+                const finalStatus = error.code === QrpcErrorCode.CANCELLED
+                    ? 'cancelled'
+                    : error.code === QrpcErrorCode.TASK_STATE_UNKNOWN
+                        ? 'unknown'
+                        : 'failed';
+                if (finalStatus === 'unknown') {
+                    await this.store.update(record.taskId, { status: 'unknown', error });
+                } else {
+                    await this.finish(record.taskId, finalStatus, { error });
+                }
+            } else {
+                await this.finish(record.taskId, 'failed', { error });
+            }
             return { isErr: true, error };
         } finally {
+            if (timeoutTimer !== undefined) {
+                clearTimeout(timeoutTimer);
+            }
             this.inflight.delete(record.taskId);
             if (this.store.purgeExpired) {
                 await this.store.purgeExpired();
@@ -783,6 +1022,10 @@ export class QrpcTaskRegistry {
         let taskRecord: QrpcTaskRecord | undefined;
         if (idempotencyKey !== undefined) {
             keyBundle = await scoped.findByIdempotency(scope, callService, callMethod, idempotencyKey);
+            if (keyBundle && this.isIdempotencyExpired(keyBundle.record)) {
+                await scoped.releaseIdempotency(scope, callService, callMethod, idempotencyKey);
+                keyBundle = undefined;
+            }
         }
         if (clientTaskId !== undefined) {
             taskRecord = await scoped.get(scope, clientTaskId);
@@ -829,10 +1072,13 @@ export class QrpcTaskRegistry {
             if (!taskDigestsEqual(candidate.digest ?? record.digest, digest)) {
                 throw idempotencyConflict();
             }
+            call.taskId = record.taskId;
             if (this.isTaskExpired(record)) {
                 throw taskExpired(record.taskId);
             }
-            call.taskId = record.taskId;
+            if (record.status === 'unknown') {
+                throw unknownStateError(record.taskId);
+            }
             markCallReplayed(call);
             return this.replayOrWaitScoped(scope, record, call, runtime);
         }
@@ -863,7 +1109,11 @@ export class QrpcTaskRegistry {
         };
 
         await authorizeTaskForCall(call, runtime, 'create', taskRefFromRecord(record, scope));
-        const begun = await scoped.begin(scope, record, digest);
+        let begun = await scoped.begin(scope, record, digest);
+        if (begun.status !== 'created' && begun.record && idempotencyKey !== undefined && this.isIdempotencyExpired(begun.record)) {
+            await scoped.releaseIdempotency(scope, callService, callMethod, idempotencyKey);
+            begun = await scoped.begin(scope, record, digest);
+        }
         if (begun.status !== 'created') {
             const existing = begun.record;
             if (!existing) {
@@ -876,10 +1126,13 @@ export class QrpcTaskRegistry {
                 || !taskDigestsEqual(begun.digest ?? existing.digest, digest)) {
                 throw idempotencyConflict();
             }
+            call.taskId = existing.taskId;
             if (this.isTaskExpired(existing)) {
                 throw taskExpired(existing.taskId);
             }
-            call.taskId = existing.taskId;
+            if (existing.status === 'unknown') {
+                throw unknownStateError(existing.taskId);
+            }
             markCallReplayed(call);
             return this.replayOrWaitScoped(scope, existing, call, runtime);
         }
@@ -889,16 +1142,24 @@ export class QrpcTaskRegistry {
 
         const controller = new AbortController();
         const key = this.inflightKey(scope, created.taskId);
-        this.inflight.set(key, { controller });
-        const externalSignal = call.signal;
-        if (externalSignal) {
-            if (externalSignal.aborted) {
-                controller.abort();
-            } else {
-                externalSignal.addEventListener('abort', () => controller.abort());
-            }
-        }
+        const entry: {
+            controller: AbortController;
+            cancelRequested?: boolean;
+            timeoutRequested?: boolean;
+        } = { controller };
+        this.inflight.set(key, entry);
+        // The request signal only ends a caller wait; it must not cancel an
+        // already-started device task on disconnect/timeout.
         call.signal = controller.signal;
+        let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+        if (this.executionTimeoutMs > 0) {
+            timeoutTimer = setTimeout(() => {
+                entry.timeoutRequested = true;
+                if (!controller.signal.aborted) {
+                    controller.abort();
+                }
+            }, this.executionTimeoutMs);
+        }
 
         let current = created;
         try {
@@ -908,26 +1169,32 @@ export class QrpcTaskRegistry {
                 { expectedVersion: current.version, expectedStatuses: ['queued'] },
                 { status: 'running' },
             );
-            if (running) {
+            if (!running) {
+                const latest = await scoped.get(scope, created.taskId);
+                if (latest?.status === 'cancelled') {
+                    return { isErr: true, error: latest.error ?? cancelledError() };
+                }
+                if (latest?.status === 'unknown') {
+                    return { isErr: true, error: latest.error ?? { code: QrpcErrorCode.TASK_STATE_UNKNOWN, message: 'Task outcome is unknown.', origin: 'remote' } };
+                }
+                if (latest) {
+                    current = latest;
+                }
+            } else {
                 current = running;
             }
 
             const response = await executor();
-
-            if (controller.signal.aborted) {
-                const error: QrpcErrorInfo = {
-                    code: QrpcErrorCode.CANCELLED,
-                    message: 'Task cancelled.',
-                    origin: 'remote',
-                };
-                await this.finishScoped(scope, created.taskId, current.version, 'cancelled', { error });
-                return { isErr: true, error };
-            }
-
-            if (response.isErr) {
-                await this.finishScoped(scope, created.taskId, current.version, 'failed', { error: response.error });
+            const finalStatus = classifyExecutorResponse(response);
+            if (finalStatus === 'succeeded') {
+                await this.finalizeScoped(scope, created.taskId, 'succeeded', { result: response.remoteReturned });
+            } else if (finalStatus === 'cancelled') {
+                await this.finalizeScoped(scope, created.taskId, 'cancelled', { error: response.error ?? cancelledError() });
+            } else if (finalStatus === 'unknown') {
+                await this.finalizeScoped(scope, created.taskId, 'unknown', { error: response.error });
+                return { isErr: true, error: response.error ?? { code: QrpcErrorCode.TASK_STATE_UNKNOWN, message: 'Task outcome is unknown.', origin: 'remote' } };
             } else {
-                await this.finishScoped(scope, created.taskId, current.version, 'succeeded', { result: response.remoteReturned });
+                await this.finalizeScoped(scope, created.taskId, 'failed', { error: response.error });
             }
             return response;
         } catch (e) {
@@ -938,9 +1205,17 @@ export class QrpcTaskRegistry {
                     message: (e as Error)?.message ?? 'Task failed.',
                     origin: 'remote',
                 };
-            await this.finishScoped(scope, created.taskId, current.version, 'failed', { error });
+            const finalStatus = error.code === QrpcErrorCode.CANCELLED
+                ? 'cancelled'
+                : error.code === QrpcErrorCode.TASK_STATE_UNKNOWN
+                    ? 'unknown'
+                    : 'failed';
+            await this.finalizeScoped(scope, created.taskId, finalStatus, { error });
             return { isErr: true, error };
         } finally {
+            if (timeoutTimer !== undefined) {
+                clearTimeout(timeoutTimer);
+            }
             this.inflight.delete(key);
             if (scoped.purgeExpired) {
                 await scoped.purgeExpired(this.now());
@@ -954,6 +1229,16 @@ export class QrpcTaskRegistry {
         }
         if (record.status === 'failed') {
             return { isErr: true, error: record.error };
+        }
+        if (record.status === 'unknown') {
+            return {
+                isErr: true,
+                error: record.error ?? {
+                    code: QrpcErrorCode.TASK_STATE_UNKNOWN,
+                    message: `Task '${record.taskId}' state is unknown and requires reconciliation.`,
+                    origin: 'remote',
+                },
+            };
         }
         if (record.status === 'cancelled' || record.status === 'expired') {
             return {
@@ -993,6 +1278,16 @@ export class QrpcTaskRegistry {
             if (resultRecord.status === 'failed') {
                 return { isErr: true, error: resultRecord.error };
             }
+            if (resultRecord.status === 'unknown') {
+                return {
+                    isErr: true,
+                    error: resultRecord.error ?? {
+                        code: QrpcErrorCode.TASK_STATE_UNKNOWN,
+                        message: `Task '${resultRecord.taskId}' state is unknown and requires reconciliation.`,
+                        origin: 'remote',
+                    },
+                };
+            }
             if (resultRecord.status === 'cancelled' || resultRecord.status === 'expired') {
                 return {
                     isErr: true,
@@ -1017,7 +1312,7 @@ export class QrpcTaskRegistry {
             return toTerminalResponse(record);
         }
 
-        const waited = await this.waitScoped(scope, record.taskId, this.waitTimeout(call));
+        const waited = await this.waitScoped(scope, record.taskId, this.waitTimeout(call), call.signal);
         if (this.isTaskExpired(waited)) {
             await authorizeTaskForCall(call, runtime, 'readResult', taskRefFromRecord(waited, scope));
             throw taskExpired(waited.taskId);
@@ -1037,43 +1332,63 @@ export class QrpcTaskRegistry {
         status: QrpcTaskStatus,
         patch: Partial<QrpcTaskRecord>,
     ): Promise<void> {
+        const now = this.now();
+        const extra: Partial<QrpcTaskRecord> = {};
+        if (status === 'cancelled') {
+            extra.cancelledAt = now;
+        }
         await this.store.update(taskId, {
             status,
-            expiresAt: this.now() + this.taskTtlMs,
+            ...this.retentionPatch(now),
+            ...extra,
             ...patch,
         });
     }
 
-    private async finishScoped(
+    private async finalizeScoped(
         scope: string,
         taskId: string,
-        expectedVersion: number | undefined,
         status: QrpcTaskStatus,
         patch: Partial<QrpcTaskRecord>,
     ): Promise<QrpcTaskRecord | undefined> {
         const scoped = this.scopedStore!;
+        const latest = await scoped.get(scope, taskId);
+        if (!latest) {
+            return undefined;
+        }
+        const now = this.now();
+        const updatePatch: Partial<QrpcTaskRecord> = {
+            status,
+            ...patch,
+        };
+        if (isExplicitTerminal(status)) {
+            Object.assign(updatePatch, this.retentionPatch(now));
+            if (status === 'cancelled') {
+                updatePatch.cancelledAt = now;
+            }
+        } else if (status === 'unknown') {
+            // Unknown tasks retain their operation/idempotency record without
+            // ordinary result TTL until reconciled.
+            updatePatch.resultExpiresAt = undefined;
+            updatePatch.idempotencyExpiresAt = undefined;
+            updatePatch.expiresAt = undefined;
+        }
         return scoped.update(
             scope,
             taskId,
-            { expectedVersion },
-            {
-                status,
-                expiresAt: this.now() + this.taskTtlMs,
-                ...patch,
-            },
+            { expectedVersion: latest.version, expectedStatuses: ['queued', 'running', 'cancelling'] },
+            updatePatch,
         );
     }
 
     public async get(taskId: string, owner?: string): Promise<QrpcTaskRecord | undefined> {
-        if (this.store.purgeExpired) {
-            await this.store.purgeExpired();
-        }
         const record = await this.store.get(taskId);
         if (!record) {
             return undefined;
         }
         this.checkOwner(record, owner);
-        if (record.expiresAt !== undefined && record.expiresAt <= this.now()) {
+        const deadline = resultDeadlineOf(record);
+        if (deadline !== undefined && deadline <= this.now()) {
             return { ...record, status: 'expired' };
         }
         return record;
@@ -1088,6 +1403,10 @@ export class QrpcTaskRegistry {
             return undefined;
         }
         this.checkOwner(record, owner);
+        const deadline = resultDeadlineOf(record);
+        if (deadline !== undefined && deadline <= this.now()) {
+            return { ...record, status: 'expired' };
+        }
         return record;
     }
 
@@ -1164,7 +1483,133 @@ export class QrpcTaskRegistry {
         return (await this.store.get(taskId))!;
     }
 
+    public async requestCancel(taskId: string, owner?: string): Promise<QrpcTaskCancelResult> {
+        const record = await this.get(taskId, owner);
+        if (!record) {
+            throw taskNotFound(taskId);
+        }
+        if (record.status === 'unknown' || record.status === 'expired') {
+            return { accepted: false, taskId, status: record.status };
+        }
+        if (isTerminal(record.status)) {
+            return { accepted: false, taskId, status: record.status };
+        }
+        if (record.status === 'cancelling') {
+            return { accepted: true, taskId, status: 'cancelling' };
+        }
+        if (record.status === 'queued') {
+            const now = this.now();
+            await this.store.update(taskId, {
+                status: 'cancelled',
+                error: cancelledError(),
+                cancelledAt: now,
+                ...this.retentionPatch(now),
+            });
+            return { accepted: true, taskId, status: 'cancelled' };
+        }
+        if (record.status === 'running') {
+            const entry = this.inflight.get(taskId);
+            if (entry && !entry.cancelRequested) {
+                entry.cancelRequested = true;
+                entry.managedCancel = true;
+                if (!entry.controller.signal.aborted) {
+                    entry.controller.abort();
+                }
+            }
+            await this.store.update(taskId, {
+                status: 'cancelling',
+                cancelRequestedAt: this.now(),
+            });
+            return { accepted: true, taskId, status: 'cancelling' };
+        }
+        return { accepted: false, taskId, status: record.status };
+    }
+
     public async cancelScoped(scope: string, taskId: string): Promise<QrpcTaskRecord> {
+        const scoped = this.scopedStore;
+        if (!scoped) {
+            throw new QrpcError({
+                code: QrpcErrorCode.INTERNAL_ERROR,
+                message: 'Scoped task store is required in protected mode.',
+                origin: 'remote',
+            });
+        }
+        await this.requestCancelScoped(scope, taskId);
+        return (await scoped.get(scope, taskId))!;
+    }
+
+    public async requestCancelScoped(scope: string, taskId: string): Promise<QrpcTaskCancelResult> {
+        const scoped = this.scopedStore;
+        if (!scoped) {
+            throw new QrpcError({
+                code: QrpcErrorCode.INTERNAL_ERROR,
+                message: 'Scoped task store is required in protected mode.',
+                origin: 'remote',
+            });
+        }
+        while (true) {
+            const record = await scoped.get(scope, taskId);
+            if (!record) {
+                throw taskNotFound(taskId);
+            }
+            if (record.status === 'unknown') {
+                return { accepted: false, taskId, status: 'unknown' };
+            }
+            if (isTerminal(record.status)) {
+                return { accepted: false, taskId, status: record.status };
+            }
+            if (record.status === 'cancelling') {
+                return { accepted: true, taskId, status: 'cancelling' };
+            }
+            if (record.status === 'queued') {
+                const cancelledNow = this.now();
+                const updated = await scoped.update(
+                    scope,
+                    taskId,
+                    { expectedVersion: record.version, expectedStatuses: ['queued'] },
+                    {
+                        status: 'cancelled',
+                        error: cancelledError(),
+                        cancelledAt: cancelledNow,
+                        ...this.retentionPatch(cancelledNow),
+                    },
+                );
+                if (updated) {
+                    return { accepted: true, taskId, status: 'cancelled' };
+                }
+                continue;
+            }
+            if (record.status === 'running') {
+                const updated = await scoped.update(
+                    scope,
+                    taskId,
+                    { expectedVersion: record.version, expectedStatuses: ['running'] },
+                    {
+                        status: 'cancelling',
+                        cancelRequestedAt: this.now(),
+                    },
+                );
+                if (!updated) {
+                    continue;
+                }
+                const entry = this.inflight.get(this.inflightKey(scope, taskId));
+                if (entry && !entry.cancelRequested) {
+                    entry.cancelRequested = true;
+                    if (!entry.controller.signal.aborted) {
+                        entry.controller.abort();
+                    }
+                }
+                return { accepted: true, taskId, status: 'cancelling' };
+            }
+            return { accepted: false, taskId, status: record.status };
+        }
+    }
+
+    public async resolveUnknownScoped(
+        scope: string,
+        taskId: string,
+        resolution: QrpcTaskUnknownResolution,
+    ): Promise<QrpcTaskRecord> {
         const scoped = this.scopedStore;
         if (!scoped) {
             throw new QrpcError({
@@ -1177,29 +1622,75 @@ export class QrpcTaskRegistry {
         if (!record) {
             throw taskNotFound(taskId);
         }
-        if (isTerminal(record.status)) {
-            return record;
+        if (record.status !== 'unknown') {
+            throw new QrpcError({
+                code: QrpcErrorCode.INVALID_REQUEST,
+                message: 'Task is not in unknown state.',
+                origin: 'remote',
+            });
         }
-        const inflight = this.inflight.get(this.inflightKey(scope, taskId));
-        if (inflight) {
-            inflight.controller.abort();
-        }
-        const error: QrpcErrorInfo = {
-            code: QrpcErrorCode.CANCELLED,
-            message: 'Task cancelled.',
-            origin: 'remote',
-        };
+        const patch: Partial<QrpcTaskRecord> = resolution.status === 'succeeded'
+            ? { result: resolution.result, error: undefined }
+            : {
+                error: resolution.error ?? (
+                    resolution.status === 'cancelled'
+                        ? cancelledError()
+                        : { code: QrpcErrorCode.INTERNAL_ERROR, message: 'Task failed.', origin: 'remote' }
+                ),
+            };
         const updated = await scoped.update(
             scope,
             taskId,
-            { expectedVersion: record.version, expectedStatuses: ['queued', 'running'] },
+            { expectedVersion: record.version, expectedStatuses: ['unknown'] },
             {
-                status: 'cancelled',
-                expiresAt: this.now() + this.taskTtlMs,
-                error,
+                status: resolution.status,
+                ...patch,
+                ...this.retentionPatch(this.now()),
             },
         );
-        return updated ?? (await scoped.get(scope, taskId))!;
+        if (!updated) {
+            throw new QrpcError({
+                code: QrpcErrorCode.TASK_IN_PROGRESS,
+                message: 'Task state changed concurrently.',
+                origin: 'remote',
+            });
+        }
+        return updated;
+    }
+
+    public async resolveUnknown(
+        taskId: string,
+        resolution: QrpcTaskUnknownResolution,
+        owner?: string,
+    ): Promise<QrpcTaskRecord> {
+        const record = await this.get(taskId, owner);
+        if (!record) {
+            throw taskNotFound(taskId);
+        }
+        if (record.status !== 'unknown') {
+            throw new QrpcError({
+                code: QrpcErrorCode.INVALID_REQUEST,
+                message: 'Task is not in unknown state.',
+                origin: 'remote',
+            });
+        }
+        const patch: Partial<QrpcTaskRecord> = resolution.status === 'succeeded'
+            ? { result: resolution.result, error: undefined }
+            : {
+                error: resolution.error ?? (
+                    resolution.status === 'cancelled'
+                        ? cancelledError()
+                        : { code: QrpcErrorCode.INTERNAL_ERROR, message: 'Task failed.', origin: 'remote' }
+                ),
+            };
+        const now = this.now();
+        await this.store.update(taskId, {
+            status: resolution.status,
+            ...this.retentionPatch(now),
+            ...(resolution.status === 'cancelled' ? { cancelledAt: now } : {}),
+            ...patch,
+        });
+        return (await this.store.get(taskId))!;
     }
 
     public async wait(taskId: string, timeoutMs?: number, owner?: string): Promise<QrpcTaskRecord> {
@@ -1207,15 +1698,13 @@ export class QrpcTaskRegistry {
         const deadline = this.now() + waitMs;
 
         while (true) {
-            if (this.store.purgeExpired) {
-                await this.store.purgeExpired();
-            }
             const record = await this.store.get(taskId);
             if (!record) {
                 throw taskNotFound(taskId);
             }
             this.checkOwner(record, owner);
-            if (record.expiresAt !== undefined && record.expiresAt <= this.now()) {
+            const deadlineAt = resultDeadlineOf(record);
+            if (deadlineAt !== undefined && deadlineAt <= this.now()) {
                 return { ...record, status: 'expired' };
             }
             if (isTerminal(record.status)) {
@@ -1232,7 +1721,12 @@ export class QrpcTaskRegistry {
         }
     }
 
-    public async waitScoped(scope: string, taskId: string, timeoutMs?: number): Promise<QrpcTaskRecord> {
+    public async waitScoped(
+        scope: string,
+        taskId: string,
+        timeoutMs?: number,
+        signal?: QrpcAbortSignalLike,
+    ): Promise<QrpcTaskRecord> {
         const scoped = this.scopedStore;
         if (!scoped) {
             throw new QrpcError({
@@ -1245,6 +1739,13 @@ export class QrpcTaskRegistry {
         const deadline = this.now() + waitMs;
 
         while (true) {
+            if (signal?.aborted) {
+                throw new QrpcError({
+                    code: QrpcErrorCode.CANCELLED,
+                    message: 'Wait cancelled.',
+                    origin: 'remote',
+                });
+            }
             const record = await scoped.get(scope, taskId);
             if (!record) {
                 throw taskNotFound(taskId);
@@ -1293,6 +1794,9 @@ export class QrpcTaskService {
             if (!record) {
                 throw taskNotFound(taskId);
             }
+            if (record.status === 'expired' || this.registry.isTaskExpired(record)) {
+                throw taskExpired(taskId);
+            }
             return toTaskView(record);
         }
         const scope = await resolveTaskScopeForCall(runtime.call, runtime);
@@ -1325,6 +1829,9 @@ export class QrpcTaskService {
                     message: `Task for idempotency key '${key}' not found.`,
                     origin: 'remote',
                 });
+            }
+            if (record.status === 'expired' || this.registry.isTaskExpired(record)) {
+                throw taskExpired(record.taskId);
             }
             return toTaskView(record);
         }
@@ -1386,13 +1893,35 @@ export class QrpcTaskService {
         if (this.registry.isTaskExpired(record)) {
             throw taskExpired(taskId);
         }
-        return toTaskView(await this.registry.cancelScoped(scope, taskId));
+        await this.registry.requestCancelScoped(scope, taskId);
+        return toTaskView((await this.registry.getScoped(scope, taskId))!);
+    }
+
+    async requestCancel(taskId: string): Promise<QrpcTaskCancelResult> {
+        const runtime = currentTaskRuntime();
+        if (!runtime) {
+            return this.registry.requestCancel(taskId, currentTaskOwner());
+        }
+        const scope = await resolveTaskScopeForCall(runtime.call, runtime);
+        const record = await this.registry.getScoped(scope, taskId);
+        if (!record) {
+            throw taskNotFound(taskId);
+        }
+        await authorizeTaskForCall(runtime.call, runtime, 'cancel', taskRefFromRecord(record, scope));
+        if (this.registry.isTaskExpired(record)) {
+            throw taskExpired(taskId);
+        }
+        return this.registry.requestCancelScoped(scope, taskId);
     }
 
     async wait(taskId: string, timeoutMs?: number): Promise<QrpcTaskView> {
         const runtime = currentTaskRuntime();
         if (!runtime) {
-            return toTaskView(await this.registry.wait(taskId, timeoutMs, currentTaskOwner()));
+            const waited = await this.registry.wait(taskId, timeoutMs, currentTaskOwner());
+            if (waited.status === 'expired' || this.registry.isTaskExpired(waited)) {
+                throw taskExpired(taskId);
+            }
+            return toTaskView(waited);
         }
         const scope = await resolveTaskScopeForCall(runtime.call, runtime);
         const record = await this.registry.getScoped(scope, taskId);
@@ -1403,7 +1932,12 @@ export class QrpcTaskService {
         if (this.registry.isTaskExpired(record)) {
             throw taskExpired(taskId);
         }
-        const waited = await this.registry.waitScoped(scope, taskId, timeoutMs);
+        const waited = await this.registry.waitScoped(
+            scope,
+            taskId,
+            timeoutMs,
+            runtime.call.signal,
+        );
         if (this.registry.isTaskExpired(waited)) {
             await authorizeTaskForCall(runtime.call, runtime, 'readResult', taskRefFromRecord(waited, scope));
             throw taskExpired(taskId);

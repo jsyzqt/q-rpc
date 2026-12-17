@@ -21,6 +21,7 @@ exports.QrpcErrorCode = {
     TASK_NOT_CANCELLABLE: 1008,
     TASK_IN_PROGRESS: 1009,
     IDEMPOTENCY_CONFLICT: 1010,
+    TASK_STATE_UNKNOWN: 1011,
     UNAUTHORIZED: 2000,
     FORBIDDEN: 2001,
     TIMEOUT: 3000,
@@ -68,6 +69,7 @@ const httpStatusForError = (code) => {
         case exports.QrpcErrorCode.TASK_NOT_CANCELLABLE:
         case exports.QrpcErrorCode.TASK_IN_PROGRESS:
         case exports.QrpcErrorCode.IDEMPOTENCY_CONFLICT:
+        case exports.QrpcErrorCode.TASK_STATE_UNKNOWN:
             return 409;
         case exports.QrpcErrorCode.METHOD_NOT_FOUND:
         case exports.QrpcErrorCode.SERVICE_NOT_FOUND:

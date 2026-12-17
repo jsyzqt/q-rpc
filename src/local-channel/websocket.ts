@@ -12,6 +12,7 @@ import {
     QrpcNotifyMessageV2,
     QrpcCancelMessageV2,
     QrpcCancelAckMessageV2,
+    QRPC_CANCEL_CANCELLING_CAPABILITY,
     QrpcPingMessageV2,
     QrpcPongMessageV2,
     QrpcStreamDataMessageV2,
@@ -88,6 +89,7 @@ interface PendingCall {
 }
 
 interface CancelWaiter {
+    promise: Promise<QrpcCancelAckMessageV2>;
     resolve: (value: QrpcCancelAckMessageV2) => void;
     reject: (reason?: any) => void;
     timer?: ReturnType<typeof setTimeout>;
@@ -225,6 +227,7 @@ export class WebSocketChannel implements QrpcClientTransport {
             method: req.method,
             args: req.args,
             meta: Object.keys(meta).length > 0 ? meta : undefined,
+            capabilities: [QRPC_CANCEL_CANCELLING_CAPABILITY],
         };
         const frame = await encodeFrame(message);
 
@@ -305,8 +308,12 @@ export class WebSocketChannel implements QrpcClientTransport {
         await this.sendRaw(message);
     }
 
-    /** Request cooperative cancellation and await the server's ack. */
+    /** Request cooperative cancellation and await the final server ack. */
     public async cancel(id: string, reason?: string): Promise<QrpcCancelAckMessageV2> {
+        const existingWaiter = this.cancelWaiters.get(id);
+        if (existingWaiter) {
+            return existingWaiter.promise;
+        }
         await this.ensureOpen();
         const message: QrpcCancelMessageV2 = {
             v: QRPC_PROTOCOL_VERSION,
@@ -316,19 +323,29 @@ export class WebSocketChannel implements QrpcClientTransport {
         };
         const frame = await encodeFrame(message);
 
+        let resolveWaiter!: (value: QrpcCancelAckMessageV2) => void;
+        let rejectWaiter!: (reason?: any) => void;
         const waiter = new Promise<QrpcCancelAckMessageV2>((resolve, reject) => {
-            const timeout = this.requestTimeout > 0 ? this.requestTimeout : 30000;
-            const entry: CancelWaiter = { resolve, reject };
-            entry.timer = setTimeout(() => {
-                this.cancelWaiters.delete(id);
-                reject(new QrpcError({
-                    code: QrpcErrorCode.TIMEOUT,
-                    message: `Cancel ack timeout after ${timeout}ms.`,
-                    origin: 'transport',
-                }));
-            }, timeout);
-            this.cancelWaiters.set(id, entry);
+            resolveWaiter = resolve;
+            rejectWaiter = reject;
         });
+        const timeout = this.requestTimeout > 0 ? this.requestTimeout : 30000;
+        const entry: CancelWaiter = {
+            promise: waiter,
+            resolve: resolveWaiter,
+            reject: rejectWaiter,
+        };
+        entry.timer = setTimeout(() => {
+            if (this.cancelWaiters.get(id) === entry) {
+                this.cancelWaiters.delete(id);
+            }
+            entry.reject(new QrpcError({
+                code: QrpcErrorCode.TIMEOUT,
+                message: `Cancel ack timeout after ${timeout}ms.`,
+                origin: 'transport',
+            }));
+        }, timeout);
+        this.cancelWaiters.set(id, entry);
 
         try {
             await this.enqueueSend(async () => {
@@ -336,14 +353,13 @@ export class WebSocketChannel implements QrpcClientTransport {
                 this.socket!.send(frame);
             });
         } catch (e) {
-            const entry = this.cancelWaiters.get(id);
-            if (entry) {
+            if (this.cancelWaiters.get(id) === entry) {
                 if (entry.timer) {
                     clearTimeout(entry.timer);
                 }
                 this.cancelWaiters.delete(id);
-                entry.reject(e);
             }
+            entry.reject(e);
         }
 
         const ack = await waiter;
@@ -589,6 +605,24 @@ export class WebSocketChannel implements QrpcClientTransport {
                 return;
             }
             case 'cancel-ack': {
+                if (message.status === 'cancelling') {
+                    // Intermediate state: wait for the final cancel-ack.
+                    return;
+                }
+                if (message.status === 'cancelled' || message.status === 'unknown') {
+                    const call = this.pending.get(message.id);
+                    if (call) {
+                        this.pending.delete(message.id);
+                        if (call.timer) {
+                            clearTimeout(call.timer);
+                        }
+                        call.reject(new QrpcError({
+                            code: QrpcErrorCode.CANCELLED,
+                            message: `Call '${message.id}' cancelled.`,
+                            origin: 'local',
+                        }));
+                    }
+                }
                 const entry = this.cancelWaiters.get(message.id);
                 if (entry) {
                     if (entry.timer) {

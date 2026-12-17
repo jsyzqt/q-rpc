@@ -1,6 +1,8 @@
 import type { QrpcErrorInfo } from './errors';
 /** Version of the WebSocket RPC protocol carried in each message. */
 export declare const QRPC_PROTOCOL_VERSION = 2;
+/** Capability advertised by clients that understand the `cancelling` state. */
+export declare const QRPC_CANCEL_CANCELLING_CAPABILITY = "cancel-cancelling";
 export interface QrpcCallMeta {
     /** Per-call timeout hint in ms. */
     timeout?: number;
@@ -14,6 +16,8 @@ export interface QrpcCallMessageV2 {
     method: string;
     args: any[];
     meta?: QrpcCallMeta;
+    /** Optional protocol capabilities; e.g. 'cancel-cancelling'. */
+    capabilities?: string[];
 }
 export interface QrpcResultMessageV2 {
     v: typeof QRPC_PROTOCOL_VERSION;
@@ -36,7 +40,7 @@ export interface QrpcCancelMessageV2 {
     id: string;
     reason?: string;
 }
-export type QrpcCancelStatus = 'cancelled' | 'running' | 'completed' | 'unknown';
+export type QrpcCancelStatus = 'cancelling' | 'cancelled' | 'running' | 'completed' | 'unknown';
 export interface QrpcCancelAckMessageV2 {
     v: typeof QRPC_PROTOCOL_VERSION;
     type: 'cancel-ack';

@@ -9,6 +9,16 @@ const dispatch_1 = require("./dispatch");
 const metrics_1 = require("../metrics");
 const policy_1 = require("../policy");
 const wsProtocol_1 = require("../wsProtocol");
+const cancelStatusForResponse = (response) => {
+    var _a;
+    if (!response.isErr) {
+        return 'completed';
+    }
+    if (((_a = response.error) === null || _a === void 0 ? void 0 : _a.code) === errors_1.QrpcErrorCode.TASK_STATE_UNKNOWN) {
+        return 'unknown';
+    }
+    return 'cancelled';
+};
 class WsConnection {
     constructor(socket, req, pushTimeout, maxPendingPushes) {
         this.socket = socket;
@@ -180,6 +190,13 @@ class WsConnection {
             state.closed = true;
         }
         this.streams.clear();
+        // End request-level waits on disconnect, but do not confuse this with
+        // an explicit task cancellation request handled by the task registry.
+        for (const inflight of this.inflight.values()) {
+            if (!inflight.controller.signal.aborted) {
+                inflight.controller.abort();
+            }
+        }
     }
     send(message) {
         const run = this.sendChain.then(() => this.writeEncoded(message), () => this.writeEncoded(message));
@@ -509,7 +526,14 @@ class QrpcWsServer {
             return;
         }
         const controller = new AbortController();
-        connection.inflight.set(message.id, { controller });
+        const supportsCancelling = Array.isArray(message.capabilities)
+            && message.capabilities.includes(wsProtocol_1.QRPC_CANCEL_CANCELLING_CAPABILITY);
+        const entry = {
+            controller,
+            supportsCancelling,
+            cancelRequested: false,
+        };
+        connection.inflight.set(message.id, entry);
         const request = {
             mjRPCClient: '2.0',
             method: message.method,
@@ -545,8 +569,32 @@ class QrpcWsServer {
                 kind: 'call',
                 policyInput,
             });
-            if (!controller.signal.aborted) {
+            if (entry.cancelRequested) {
+                const finalStatus = cancelStatusForResponse(response);
+                entry.finalCancelStatus = finalStatus;
+                entry.finalResult = response.isErr ? undefined : response.remoteReturned;
+                entry.finalError = response.error;
+                if (entry.supportsCancelling) {
+                    try {
+                        await connection.sendRaw({
+                            v: wsProtocol_1.QRPC_PROTOCOL_VERSION,
+                            type: 'cancel-ack',
+                            id: message.id,
+                            status: finalStatus,
+                            result: entry.finalResult,
+                            error: entry.finalError,
+                        });
+                    }
+                    catch (e) {
+                        // Socket may already be gone.
+                    }
+                }
+            }
+            try {
                 await connection.sendResult(message.id, response);
+            }
+            catch (e) {
+                // Socket may already be gone.
             }
         }
         finally {
@@ -586,8 +634,9 @@ class QrpcWsServer {
         }).catch(() => undefined);
     }
     async handleCancel(connection, message) {
-        const record = connection.inflight.get(message.id);
-        if (!record) {
+        var _a;
+        const entry = connection.inflight.get(message.id);
+        if (!entry) {
             await connection.sendRaw({
                 v: wsProtocol_1.QRPC_PROTOCOL_VERSION,
                 type: 'cancel-ack',
@@ -596,12 +645,27 @@ class QrpcWsServer {
             });
             return;
         }
-        record.controller.abort();
+        if (entry.cancelRequested) {
+            const status = (_a = entry.finalCancelStatus) !== null && _a !== void 0 ? _a : (entry.supportsCancelling ? 'cancelling' : 'running');
+            await connection.sendRaw({
+                v: wsProtocol_1.QRPC_PROTOCOL_VERSION,
+                type: 'cancel-ack',
+                id: message.id,
+                status,
+                result: entry.finalCancelStatus === 'completed' ? entry.finalResult : undefined,
+                error: entry.finalError,
+            });
+            return;
+        }
+        entry.cancelRequested = true;
+        if (!entry.controller.signal.aborted) {
+            entry.controller.abort();
+        }
         await connection.sendRaw({
             v: wsProtocol_1.QRPC_PROTOCOL_VERSION,
             type: 'cancel-ack',
             id: message.id,
-            status: 'cancelled',
+            status: entry.supportsCancelling ? 'cancelling' : 'running',
         });
     }
 }

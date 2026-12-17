@@ -23,6 +23,8 @@ import {
     QrpcNotifyMessageV2,
     QrpcCancelMessageV2,
     QrpcCancelAckMessageV2,
+    QrpcCancelStatus,
+    QRPC_CANCEL_CANCELLING_CAPABILITY,
     QrpcPingMessageV2,
     QrpcPongMessageV2,
     QrpcStreamCancelMessageV2,
@@ -76,15 +78,34 @@ export interface QrpcStreamWriter {
     end(error?: QrpcErrorInfo): Promise<void>;
 }
 
+const cancelStatusForResponse = (response: rpcResponse): QrpcCancelStatus => {
+    if (!response.isErr) {
+        return 'completed';
+    }
+    if (response.error?.code === QrpcErrorCode.TASK_STATE_UNKNOWN) {
+        return 'unknown';
+    }
+    return 'cancelled';
+};
+
 /**
  * Handle to a connected client. Lets the server push calls, open streams and
  * track in-flight cancellable calls.
  */
+export interface QrpcInflightCall {
+    readonly controller: AbortController;
+    readonly supportsCancelling: boolean;
+    cancelRequested: boolean;
+    finalCancelStatus?: QrpcCancelStatus;
+    finalResult?: any;
+    finalError?: QrpcErrorInfo;
+}
+
 export interface QrpcConnection {
     readonly id: string;
     readonly socket: WebSocket;
     readonly context: any;
-    readonly inflight: Map<string, { controller: AbortController }>;
+    readonly inflight: Map<string, QrpcInflightCall>;
     readonly alive: boolean;
     call(method: string, args?: any[], additionID?: string): Promise<rpcResponse>;
     /** Fire-and-forget notification to the client (no result). */
@@ -97,7 +118,7 @@ class WsConnection implements QrpcConnection {
     public readonly id = getUniqueID();
     public context: any;
     public alive = true;
-    public readonly inflight = new Map<string, { controller: AbortController }>();
+    public readonly inflight = new Map<string, QrpcInflightCall>();
 
     private readonly pending = new Map<string, PendingPush>();
     private readonly streams = new Map<string, { closed: boolean }>();
@@ -287,6 +308,13 @@ class WsConnection implements QrpcConnection {
             state.closed = true;
         }
         this.streams.clear();
+        // End request-level waits on disconnect, but do not confuse this with
+        // an explicit task cancellation request handled by the task registry.
+        for (const inflight of this.inflight.values()) {
+            if (!inflight.controller.signal.aborted) {
+                inflight.controller.abort();
+            }
+        }
     }
 
     private send(message: QrpcMessageV2): Promise<void> {
@@ -657,7 +685,14 @@ export class QrpcWsServer<T> {
         }
 
         const controller = new AbortController();
-        connection.inflight.set(message.id, { controller });
+        const supportsCancelling = Array.isArray(message.capabilities)
+            && message.capabilities.includes(QRPC_CANCEL_CANCELLING_CAPABILITY);
+        const entry: QrpcInflightCall = {
+            controller,
+            supportsCancelling,
+            cancelRequested: false,
+        };
+        connection.inflight.set(message.id, entry);
 
         const request: rpcRequest = {
             mjRPCClient: '2.0',
@@ -695,8 +730,30 @@ export class QrpcWsServer<T> {
                 kind: 'call',
                 policyInput,
             });
-            if (!controller.signal.aborted) {
+            if (entry.cancelRequested) {
+                const finalStatus = cancelStatusForResponse(response);
+                entry.finalCancelStatus = finalStatus;
+                entry.finalResult = response.isErr ? undefined : response.remoteReturned;
+                entry.finalError = response.error;
+                if (entry.supportsCancelling) {
+                    try {
+                        await connection.sendRaw({
+                            v: QRPC_PROTOCOL_VERSION,
+                            type: 'cancel-ack',
+                            id: message.id,
+                            status: finalStatus,
+                            result: entry.finalResult,
+                            error: entry.finalError,
+                        });
+                    } catch (e) {
+                        // Socket may already be gone.
+                    }
+                }
+            }
+            try {
                 await connection.sendResult(message.id, response);
+            } catch (e) {
+                // Socket may already be gone.
             }
         } finally {
             connection.inflight.delete(message.id);
@@ -736,8 +793,8 @@ export class QrpcWsServer<T> {
     }
 
     private async handleCancel(connection: WsConnection, message: QrpcCancelMessageV2): Promise<void> {
-        const record = connection.inflight.get(message.id);
-        if (!record) {
+        const entry = connection.inflight.get(message.id);
+        if (!entry) {
             await connection.sendRaw({
                 v: QRPC_PROTOCOL_VERSION,
                 type: 'cancel-ack',
@@ -746,12 +803,28 @@ export class QrpcWsServer<T> {
             });
             return;
         }
-        record.controller.abort();
+        if (entry.cancelRequested) {
+            const status = entry.finalCancelStatus
+                ?? (entry.supportsCancelling ? 'cancelling' : 'running');
+            await connection.sendRaw({
+                v: QRPC_PROTOCOL_VERSION,
+                type: 'cancel-ack',
+                id: message.id,
+                status,
+                result: entry.finalCancelStatus === 'completed' ? entry.finalResult : undefined,
+                error: entry.finalError,
+            });
+            return;
+        }
+        entry.cancelRequested = true;
+        if (!entry.controller.signal.aborted) {
+            entry.controller.abort();
+        }
         await connection.sendRaw({
             v: QRPC_PROTOCOL_VERSION,
             type: 'cancel-ack',
             id: message.id,
-            status: 'cancelled',
+            status: entry.supportsCancelling ? 'cancelling' : 'running',
         });
     }
 }

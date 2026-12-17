@@ -5,7 +5,7 @@ import { QrpcErrorInfo } from '../errors';
 import type { QrpcTaskRegistry } from '../tasks';
 import { QrpcMetrics } from '../metrics';
 import { QrpcPolicyOptions } from '../policy';
-import { QrpcCallMeta } from '../wsProtocol';
+import { QrpcCancelStatus, QrpcCallMeta } from '../wsProtocol';
 export interface QrpcWsVerifyInfo {
     origin: string | undefined;
     secure: boolean;
@@ -48,13 +48,19 @@ export interface QrpcStreamWriter {
  * Handle to a connected client. Lets the server push calls, open streams and
  * track in-flight cancellable calls.
  */
+export interface QrpcInflightCall {
+    readonly controller: AbortController;
+    readonly supportsCancelling: boolean;
+    cancelRequested: boolean;
+    finalCancelStatus?: QrpcCancelStatus;
+    finalResult?: any;
+    finalError?: QrpcErrorInfo;
+}
 export interface QrpcConnection {
     readonly id: string;
     readonly socket: WebSocket;
     readonly context: any;
-    readonly inflight: Map<string, {
-        controller: AbortController;
-    }>;
+    readonly inflight: Map<string, QrpcInflightCall>;
     readonly alive: boolean;
     call(method: string, args?: any[], additionID?: string): Promise<rpcResponse>;
     /** Fire-and-forget notification to the client (no result). */

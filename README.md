@@ -343,12 +343,37 @@ const task = await client.tasks().getByIdempotencyKey('math', 'calibrate', 'cali
 - Task records retain their terminal result for `taskTtlMs` so retries can
   replay without executing the method again.
 
+**Task lifecycle and cancellation:**
+
+- Retention options are independent: `resultRetentionMs` controls when the
+  result/error body is deleted and reads/replays return `TASK_EXPIRED`, while
+  `idempotencyRetentionMs` controls when the dedup index is released
+  (`idempotencyRetentionMs >= resultRetentionMs`). `taskTtlMs` maps to both for
+  compatibility. `executionTimeoutMs` asks for cooperative stop and keeps the
+  task pending until the executor reports a real outcome.
+- `cancel()` / `requestCancel()` distinguish request, confirmation and final
+  result: a running task enters `cancelling`, duplicate cancels are idempotent,
+  and only an executor-confirmed result reaches `cancelled` / `succeeded` /
+  `failed`. A real success is never overwritten by a late cancel.
+- Business executors report an unconfirmable device/operation outcome by
+  throwing `QrpcTaskUnknownError` (code `TASK_STATE_UNKNOWN`). The task remains
+  `unknown` with its operation record and idempotency protection until
+  reconciled (`QrpcTaskRegistry.resolveUnknownScoped` / `resolveUnknown`).
+- `QrpcTaskStatus` now includes `cancelling` and `unknown`, and
+  `QrpcCancelStatus` includes `cancelling`. WebSocket clients advertise the
+  `cancel-cancelling` capability; legacy clients receive `running` instead of
+  `cancelling` and still receive the final result.
+
 **Migration notes:** existing unscoped task records are not automatically
 assigned to a protected scope; reconcile or export them offline before switching
 a deployment to protected mode. Protected mode never trusts client
 `meta.owner` and rejects client-chosen task IDs that do not already exist in the
 caller's scope. Same-scope idempotency-key reuse with different parameters or a
-different route returns `IDEMPOTENCY_CONFLICT` (HTTP 409).
+different route returns `IDEMPOTENCY_CONFLICT` (HTTP 409). Clients/tests that
+asserted an immediate `cancelled` status before the executor stopped must now
+observe `cancelling` until confirmation. The scoped store keeps expired task
+tombstones for consistent `TASK_EXPIRED` responses while deleting result bodies
+and releasing idempotency entries independently.
 
 ```ts
 import { getRpcCallContext } from '@jsyzqt/q-rpc/server';

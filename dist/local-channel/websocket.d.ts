@@ -108,7 +108,7 @@ export declare class WebSocketChannel implements QrpcClientTransport {
     send(req: rpcRequest, options?: QrpcSendOptions): Promise<rpcResponse>;
     /** Fire-and-forget notification (no result expected). */
     notify(method: string, args?: any[], additionID?: string): Promise<void>;
-    /** Request cooperative cancellation and await the server's ack. */
+    /** Request cooperative cancellation and await the final server ack. */
     cancel(id: string, reason?: string): Promise<QrpcCancelAckMessageV2>;
     getStats(): {
         connected: boolean;

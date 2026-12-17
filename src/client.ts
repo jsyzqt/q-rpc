@@ -5,9 +5,10 @@ export type { Remote } from './local';
 export { QrpcError, QrpcErrorCode } from './errors';
 export type { QrpcErrorInfo, QrpcErrorOptions, QrpcErrorOrigin } from './errors';
 
-export { QrpcTaskRegistry, QrpcTaskService, InMemoryTaskStore, SequentialTaskIdGenerator, QRPC_TASK_SERVICE } from './tasks';
+export { QrpcTaskRegistry, QrpcTaskService, InMemoryTaskStore, SequentialTaskIdGenerator, QRPC_TASK_SERVICE, QrpcTaskUnknownError } from './tasks';
 export type {
     QrpcTaskBeginResult,
+    QrpcTaskCancelResult,
     QrpcTaskDigest,
     QrpcTaskIdGenerator,
     QrpcTaskIdempotencyMatch,
@@ -16,6 +17,7 @@ export type {
     QrpcTaskReservation,
     QrpcTaskStatus,
     QrpcTaskStore,
+    QrpcTaskUnknownResolution,
     QrpcTaskUpdateCondition,
     QrpcTaskView,
     QrpcScopedTaskBeginResult,
