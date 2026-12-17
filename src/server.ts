@@ -10,7 +10,7 @@ export * from './metrics';
 
 export { QrpcServiceRegistry } from './registry';
 
-export { dispatchRequest, rpcErrorResponse } from './remote-channel/dispatch';
+export { dispatchCall, dispatchRequest, rpcErrorResponse } from './remote-channel/dispatch';
 
 export { QrpcParser } from './remote-channel/qrpcParser';
 export type {
@@ -30,6 +30,9 @@ export type { QrpcConnection, QrpcWsServerOptions, QrpcWsVerifyInfo } from './re
 
 export type {
     QrpcDispatcher,
+    QrpcResolvedRoute,
+    QrpcCallKind,
+    QrpcCallContext,
     QrpcServerTransport,
     QrpcTransportType,
     QrpcMessage,
@@ -38,6 +41,22 @@ export type {
     rpcRequest,
     rpcResponse,
 } from './interfaces';
+
+export { validatePolicyOptions } from './policy';
+export type {
+    Awaitable,
+    Call,
+    Outcome,
+    QrpcDirectPolicyInput,
+    QrpcHttpPolicyInput,
+    QrpcPolicyMode,
+    QrpcPolicyOptions,
+    QrpcWsPolicyInput,
+    ServerPolicy,
+    TaskAction,
+    TaskPolicy,
+    TaskRef,
+} from './policy';
 
 export { createServerTransport } from './transport-server';
 export type {

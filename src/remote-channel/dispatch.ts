@@ -1,9 +1,26 @@
-import { QrpcAbortSignalLike, QrpcCallContext, QrpcDispatcher, rpcRequest, rpcResponse } from '../interfaces';
-import { QrpcError, QrpcErrorCode } from '../errors';
-import { markCallContext } from '../context';
+import {
+    QrpcAbortSignalLike,
+    QrpcCallContext,
+    QrpcCallKind,
+    QrpcDispatcher,
+    QrpcResolvedRoute,
+    rpcRequest,
+    rpcResponse,
+} from '../interfaces';
+import { QrpcError, QrpcErrorCode, QrpcErrorInfo } from '../errors';
+import { isCallReplayed, markCallContext } from '../context';
 import { QrpcTaskRegistry } from '../tasks';
-import { QrpcMetricName, QrpcMetrics } from '../metrics';
+import { QrpcMetricName, QrpcMetricEvent, QrpcMetrics } from '../metrics';
 import { serializationError } from '../utils/serializationError';
+import {
+    Call,
+    Outcome,
+    QrpcPolicyOptions,
+    buildPolicyCall,
+    runPolicyHook,
+    snapshotContext,
+    validatePolicyOptions,
+} from '../policy';
 
 /** Build an error response shared by all server transports. */
 export const rpcErrorResponse = (
@@ -24,7 +41,29 @@ export const rpcErrorResponse = (
     };
 };
 
-export interface QrpcDispatchOptions {
+const safeError = (code: number, message: string): rpcResponse => ({
+    isErr: true,
+    error: { code, message, origin: 'remote' },
+});
+
+const policyErrorResponse = (e: any, label: string): rpcResponse => {
+    if (e instanceof QrpcError) {
+        const error: QrpcErrorInfo = {
+            code: e.code,
+            message: e.message,
+            origin: 'remote',
+        };
+        return { isErr: true, error };
+    }
+    const message = label === 'resolveContext'
+        ? 'Failed to build call context.'
+        : label === 'beforeCall'
+            ? 'Call authorization failed.'
+            : 'Policy evaluation failed.';
+    return safeError(QrpcErrorCode.INTERNAL_ERROR, message);
+};
+
+export interface QrpcDispatchOptions extends QrpcPolicyOptions<any, any> {
     transport?: string;
     /** Positional context passed to the business method (req/res, connection, ...). */
     extra?: any[];
@@ -36,17 +75,72 @@ export interface QrpcDispatchOptions {
     user?: any;
     taskRegistry?: QrpcTaskRegistry;
     metrics?: QrpcMetrics;
+    kind?: QrpcCallKind;
+    /** Adapter-constructed input passed to policy.resolveContext(). */
+    policyInput?: unknown;
 }
 
+type InternalCall = QrpcCallContext & {
+    context?: any;
+    kind: QrpcCallKind;
+    args: readonly unknown[];
+};
+
+const emitMetric = (metrics: QrpcMetrics | undefined, event: QrpcMetricEvent): void => {
+    if (!metrics?.onMetric) {
+        return;
+    }
+    try {
+        const result: any = metrics.onMetric(event);
+        if (result && typeof result.then === 'function') {
+            result.then(undefined, () => undefined);
+        }
+    } catch (e) {
+        // Observation must never change the business result.
+    }
+};
+
+const buildOutcome = (
+    response: rpcResponse,
+    call: InternalCall,
+    started: number,
+    rejectedByPolicy: boolean,
+): Outcome => {
+    let status: Outcome['status'] = 'ok';
+    if (rejectedByPolicy) {
+        status = 'rejected';
+    } else if (response.isErr) {
+        status = response.error?.code === QrpcErrorCode.CANCELLED ? 'cancelled' : 'failed';
+    }
+    return {
+        status,
+        replayed: isCallReplayed(call),
+        durationMs: Math.max(0, Date.now() - started),
+        code: response.error?.code,
+    };
+};
+
 /**
- * Task/metrics aware dispatch entry shared by all server transports.
+ * Task/metrics/policy aware dispatch entry shared by all server transports.
  */
 export const dispatchCall = async (
     qrpcServer: QrpcDispatcher,
     request: rpcRequest,
     options: QrpcDispatchOptions = {},
 ): Promise<rpcResponse> => {
-    const call: QrpcCallContext = {
+    let policyValidation;
+    try {
+        policyValidation = validatePolicyOptions(options, qrpcServer);
+    } catch (e) {
+        return safeError(QrpcErrorCode.INTERNAL_ERROR, 'Invalid policy configuration.');
+    }
+    const policyEnabled = policyValidation.enabled;
+    const policyTimeoutMs = policyValidation.timeoutMs;
+    const afterCallTimeoutMs = policyValidation.afterCallTimeoutMs;
+    const kind = options.kind ?? 'call';
+    const args = Object.freeze([...(request.args ?? [])]) as readonly unknown[];
+    const started = Date.now();
+    const call: InternalCall = {
         requestId: request.id,
         service: request.additionID,
         method: request.method,
@@ -57,52 +151,187 @@ export const dispatchCall = async (
         signal: options.signal,
         meta: options.meta,
         user: options.user,
-        startedAt: Date.now(),
+        startedAt: started,
+        kind,
+        args,
     };
 
-    const execute = async (): Promise<rpcResponse> => {
-        try {
-            qrpcServer.checkRequestType(request);
-            return await qrpcServer.parseMethod(request, ...(options.extra ?? []), markCallContext(call));
-        } catch (e) {
-            return rpcErrorResponse(e);
-        }
-    };
+    let response: rpcResponse | undefined;
+    let route: QrpcResolvedRoute | undefined;
+    let enteredBeforeCall = false;
+    let rejectedByPolicy = false;
+    let contextSnapshot: Readonly<any> | undefined;
+    let beforeCallView: Call<any> | undefined;
 
-    const useTask = !!options.taskRegistry
-        && (options.idempotencyKey !== undefined
-            || options.taskId !== undefined
-            || options.meta?.task === true);
-
-    const started = Date.now();
-    let response: rpcResponse;
     try {
-        response = useTask
-            ? await options.taskRegistry!.execute(request, call, execute)
-            : await execute();
+        // 1. Format/version validation must happen before any task lookup.
+        qrpcServer.checkRequestType(request);
+
+        // 2. Resolve the canonical route and method allowlist without executing.
+        const resolver = qrpcServer.resolveRoute;
+        if (resolver) {
+            route = await resolver.call(qrpcServer, request);
+            if (!route.found) {
+                response = safeError(
+                    QrpcErrorCode.SERVICE_NOT_FOUND,
+                    `No service registered for additionID '${request.additionID}'.`,
+                );
+            } else if (!route.callable) {
+                response = safeError(QrpcErrorCode.METHOD_NOT_FOUND, 'No specified Method.');
+            } else {
+                call.service = route.service;
+                call.method = route.method;
+            }
+        } else if (policyEnabled) {
+            response = safeError(QrpcErrorCode.INTERNAL_ERROR, 'Policy route resolver unavailable.');
+        } else {
+            route = {
+                service: request.additionID,
+                method: request.method,
+                found: true,
+                callable: true,
+            };
+        }
+
+        // 3. Build trusted per-request context from the server-side policy.
+        if (!response && policyEnabled) {
+            const policy = options.policy!;
+            const input = options.policyInput !== undefined
+                ? options.policyInput
+                : {
+                    transport: call.transport,
+                    request,
+                    extra: options.extra,
+                    kind,
+                };
+            try {
+                const resolved = await runPolicyHook(
+                    'resolveContext',
+                    policyTimeoutMs,
+                    () => policy.resolveContext(input),
+                );
+                if (resolved === null || resolved === undefined) {
+                    throw new QrpcError({
+                        code: QrpcErrorCode.UNAUTHORIZED,
+                        message: 'Unauthorized.',
+                        origin: 'remote',
+                    });
+                }
+                contextSnapshot = snapshotContext(resolved);
+                call.context = contextSnapshot;
+                if (policy.mapLegacyUser) {
+                    call.user = await runPolicyHook(
+                        'resolveContext',
+                        policyTimeoutMs,
+                        () => policy.mapLegacyUser!(contextSnapshot!),
+                    );
+                } else {
+                    // In protected mode never fall back to client-supplied user fields.
+                    call.user = undefined;
+                }
+                beforeCallView = buildPolicyCall(call, contextSnapshot, kind, args);
+            } catch (e) {
+                response = policyErrorResponse(e, 'resolveContext');
+            }
+        }
+
+        // 4. Execute business authorization before task handling.
+        if (!response && policyEnabled && beforeCallView) {
+            enteredBeforeCall = true;
+            try {
+                await runPolicyHook(
+                    'beforeCall',
+                    policyTimeoutMs,
+                    () => options.policy!.beforeCall(beforeCallView!),
+                );
+            } catch (e) {
+                rejectedByPolicy = true;
+                response = policyErrorResponse(e, 'beforeCall');
+            }
+        }
+
+        // 5. Execute business method, or task handling after policy success.
+        if (!response) {
+            const execute = async (): Promise<rpcResponse> => {
+                try {
+                    return await qrpcServer.parseMethod(
+                        request,
+                        ...(options.extra ?? []),
+                        markCallContext(call),
+                    );
+                } catch (e) {
+                    return rpcErrorResponse(e);
+                }
+            };
+
+            const useTask = kind === 'call'
+                && !!options.taskRegistry
+                && (options.idempotencyKey !== undefined
+                    || options.taskId !== undefined
+                    || options.meta?.task === true);
+
+            try {
+                response = useTask
+                    ? await options.taskRegistry!.execute(request, call, execute)
+                    : await execute();
+            } catch (e) {
+                response = rpcErrorResponse(e);
+            }
+            if (call.taskId !== undefined) {
+                response.taskId = call.taskId;
+            }
+        }
     } catch (e) {
         response = rpcErrorResponse(e);
     }
 
-    if (call.taskId !== undefined) {
-        response.taskId = call.taskId;
+    if (!response) {
+        response = safeError(QrpcErrorCode.INTERNAL_ERROR, 'Error occours when handling request data.');
     }
 
+    const finalCall = call;
+    // Ensure the context remains available to the business method even when
+    // policy execution happened before parseMethod created its ALS store.
+    if (contextSnapshot !== undefined && finalCall.context === undefined) {
+        finalCall.context = contextSnapshot;
+    }
+
+    // 6. Observation hook: called once for every request that entered beforeCall.
+    if (enteredBeforeCall && policyEnabled && options.policy?.afterCall) {
+        const outcome = buildOutcome(response, finalCall, started, rejectedByPolicy);
+        const view = buildPolicyCall(
+            finalCall,
+            contextSnapshot ?? finalCall.context,
+            kind,
+            args,
+        );
+        try {
+            await runPolicyHook(
+                'afterCall',
+                afterCallTimeoutMs,
+                () => options.policy!.afterCall!(view, outcome),
+            );
+        } catch (e) {
+            // Observation failures must not alter the response.
+        }
+    }
+
+    // 7. Metrics: isolate sync/async sink failures from the response.
     if (options.metrics) {
         const labels = {
-            transport: call.transport,
-            service: call.service,
-            method: call.method,
+            transport: finalCall.transport,
+            service: route?.found ? route.service : 'unknown',
+            method: route?.found ? route.method : 'unknown',
         };
         const now = Date.now();
-        options.metrics.onMetric?.({
+        emitMetric(options.metrics, {
             name: QrpcMetricName.CALL_TOTAL,
             type: 'counter',
             value: 1,
             labels,
             timestamp: started,
         });
-        options.metrics.onMetric?.({
+        emitMetric(options.metrics, {
             name: QrpcMetricName.CALL_DURATION_MS,
             type: 'histogram',
             value: now - started,
@@ -110,7 +339,7 @@ export const dispatchCall = async (
             timestamp: now,
         });
         if (response.isErr) {
-            options.metrics.onMetric?.({
+            emitMetric(options.metrics, {
                 name: QrpcMetricName.CALL_ERRORS_TOTAL,
                 type: 'counter',
                 value: 1,

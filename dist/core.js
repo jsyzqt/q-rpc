@@ -36,7 +36,7 @@ var __importStar = (this && this.__importStar) || (function () {
     };
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.Server = exports.clientFactory = exports.createServerTransport = exports.createClientTransport = exports.WsFrame = exports.BinaryCodec = exports.rpcErrorResponse = exports.dispatchRequest = exports.QrpcParser = exports.HttpServerTransport = exports.QrpcWsServer = exports.RemoteChannel = exports.WebSocketChannel = exports.FetchChannel = exports.ClientChannel = exports.QrpcServiceRegistry = void 0;
+exports.Server = exports.clientFactory = exports.createServerTransport = exports.createClientTransport = exports.WsFrame = exports.BinaryCodec = exports.validatePolicyOptions = exports.rpcErrorResponse = exports.dispatchRequest = exports.dispatchCall = exports.QrpcParser = exports.HttpServerTransport = exports.QrpcWsServer = exports.RemoteChannel = exports.WebSocketChannel = exports.FetchChannel = exports.ClientChannel = exports.QrpcServiceRegistry = void 0;
 __exportStar(require("./local"), exports);
 __exportStar(require("./remote"), exports);
 __exportStar(require("./interfaces"), exports);
@@ -58,8 +58,11 @@ Object.defineProperty(exports, "HttpServerTransport", { enumerable: true, get: f
 var qrpcParser_1 = require("./remote-channel/qrpcParser");
 Object.defineProperty(exports, "QrpcParser", { enumerable: true, get: function () { return qrpcParser_1.QrpcParser; } });
 var dispatch_1 = require("./remote-channel/dispatch");
+Object.defineProperty(exports, "dispatchCall", { enumerable: true, get: function () { return dispatch_1.dispatchCall; } });
 Object.defineProperty(exports, "dispatchRequest", { enumerable: true, get: function () { return dispatch_1.dispatchRequest; } });
 Object.defineProperty(exports, "rpcErrorResponse", { enumerable: true, get: function () { return dispatch_1.rpcErrorResponse; } });
+var policy_1 = require("./policy");
+Object.defineProperty(exports, "validatePolicyOptions", { enumerable: true, get: function () { return policy_1.validatePolicyOptions; } });
 exports.BinaryCodec = __importStar(require("./utils/binaryCodec"));
 exports.WsFrame = __importStar(require("./utils/wsFrame"));
 var transport_1 = require("./transport");

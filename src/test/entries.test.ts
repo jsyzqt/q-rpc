@@ -23,6 +23,8 @@ assert.strictEqual(typeof (server as any).QrpcParser, 'function', 'QrpcParser');
 assert.strictEqual(typeof (server as any).QrpcWsServer, 'function', 'QrpcWsServer');
 assert.strictEqual(typeof (server as any).HttpServerTransport, 'function', 'HttpServerTransport');
 assert.strictEqual(typeof (server as any).dispatchRequest, 'function', 'dispatchRequest');
+assert.strictEqual(typeof (server as any).dispatchCall, 'function', 'dispatchCall');
+assert.strictEqual(typeof (server as any).validatePolicyOptions, 'function', 'validatePolicyOptions');
 assert.strictEqual(typeof (server as any).createServerTransport, 'function', 'createServerTransport');
 assert.strictEqual((server as any).FetchChannel, undefined, 'server entry has no FetchChannel');
 

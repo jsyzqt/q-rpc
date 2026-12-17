@@ -1,6 +1,7 @@
 import { QrpcDispatcher } from '../interfaces';
 import type { QrpcTaskRegistry } from '../tasks';
 import type { QrpcMetrics } from '../metrics';
+import { QrpcPolicyOptions } from '../policy';
 export type QrpcNextFunction = (err?: any) => void;
 export type QrpcRequestHandler = (req: any, res: any, next: QrpcNextFunction) => any;
 export interface QrpcBodyParserOptions {
@@ -29,7 +30,7 @@ export interface QrpcMultipartOptions {
     preservePath?: boolean;
     [key: string]: any;
 }
-export interface QrpcParserDispatchOptions {
+export interface QrpcParserDispatchOptions extends QrpcPolicyOptions<any, any> {
     taskRegistry?: QrpcTaskRegistry;
     metrics?: QrpcMetrics;
 }

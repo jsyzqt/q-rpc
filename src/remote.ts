@@ -1,4 +1,4 @@
-import { QrpcCallContext, QrpcDispatcher, rpcResponse, rpcRequest } from './interfaces';
+import { QrpcCallContext, QrpcDispatcher, QrpcResolvedRoute, rpcResponse, rpcRequest } from './interfaces';
 import { isQrpcCallContext } from './context';
 import { QrpcError, QrpcErrorCode } from './errors';
 import { serializationError } from './utils/serializationError';
@@ -167,6 +167,22 @@ export class qRPCServer<T> implements QrpcDispatcher {
         return this.registerService;
     }
 
+    /** Resolve the canonical route and method allowlist without executing it. */
+    public resolveRoute(reqData: rpcRequest): QrpcResolvedRoute {
+        const method = reqData.method;
+        const callable = this.serviceMethods.some(name => name === method);
+        return {
+            service: reqData.additionID,
+            method,
+            found: true,
+            callable,
+        };
+    }
+
+    public validatePolicySupport(): void {
+        // qRPCServer always provides a side-effect-free route resolver.
+    }
+
     public checkRequestType(reqData: rpcRequest){
         if (this.supportedClientVersions && reqData && !this.supportedClientVersions.includes(reqData.mjRPCClient)) {
             throw new QrpcError({
@@ -247,6 +263,11 @@ export class qRPCServer<T> implements QrpcDispatcher {
     //     return true;
     // }
 
+    /**
+     * Low-level method execution entry. In protected deployments transports must
+     * use dispatchCall/dispatchRequest so validation, route resolution and
+     * policy hooks run before this method; direct calls bypass ServerPolicy.
+     */
     public async parseMethod(reqData: rpcRequest, ...args: any): Promise<rpcResponse> {
         // try {
         //     this.checkVariableType(reqData);

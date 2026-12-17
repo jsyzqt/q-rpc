@@ -3,7 +3,7 @@ export type { Remote } from './local';
 export { QrpcError, QrpcErrorCode } from './errors';
 export type { QrpcErrorInfo, QrpcErrorOptions, QrpcErrorOrigin } from './errors';
 export { QrpcTaskRegistry, QrpcTaskService, InMemoryTaskStore, SequentialTaskIdGenerator, QRPC_TASK_SERVICE } from './tasks';
-export type { QrpcTaskBeginResult, QrpcTaskIdGenerator, QrpcTaskRecord, QrpcTaskRegistryOptions, QrpcTaskStatus, QrpcTaskStore } from './tasks';
+export type { QrpcTaskBeginResult, QrpcTaskDigest, QrpcTaskIdGenerator, QrpcTaskRecord, QrpcTaskRegistryOptions, QrpcTaskReservation, QrpcTaskStatus, QrpcTaskStore, QrpcTaskUpdateCondition, QrpcScopedTaskBeginResult, QrpcScopedTaskBeginStatus, QrpcScopedTaskStore, } from './tasks';
 export { QrpcMetricsRegistry } from './metrics';
 export type { QrpcMetricEvent, QrpcMetrics, QrpcMetricType, QrpcMetricsSnapshot } from './metrics';
 export type { QrpcSendOptions } from './interfaces';

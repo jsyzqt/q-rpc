@@ -1,5 +1,5 @@
 import { QRPCServerOptions } from './remote';
-import { QrpcDispatcher, rpcRequest, rpcResponse } from './interfaces';
+import { QrpcDispatcher, QrpcResolvedRoute, rpcRequest, rpcResponse } from './interfaces';
 /**
  * Routes requests to different services by `rpcRequest.additionID`. Implements
  * the same {@link QrpcDispatcher} surface as `qRPCServer`, so it can be used
@@ -14,6 +14,9 @@ export declare class QrpcServiceRegistry implements QrpcDispatcher {
     setDefault(service: any, options?: QRPCServerOptions): this;
     has(additionID: string): boolean;
     private resolve;
+    private resolveTarget;
+    resolveRoute(reqData: rpcRequest): QrpcResolvedRoute | Promise<QrpcResolvedRoute>;
+    validatePolicySupport(): void;
     checkRequestType(reqData: rpcRequest): boolean;
     parseMethod(reqData: rpcRequest, ...args: any[]): Promise<rpcResponse>;
 }

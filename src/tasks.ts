@@ -1,6 +1,7 @@
 import { QrpcCallContext, rpcRequest, rpcResponse } from './interfaces';
 import { QrpcError, QrpcErrorCode, QrpcErrorInfo } from './errors';
 import { getRpcCallContext } from './remote';
+import { markCallReplayed } from './context';
 import { getUniqueID } from './utils/random-id';
 
 export const QRPC_TASK_SERVICE = '__qrpc_task';
@@ -26,11 +27,77 @@ export interface QrpcTaskRecord {
     error?: QrpcErrorInfo;
     meta?: Record<string, any>;
     owner?: string;
+    /** Optional trusted resource identifier (e.g. device id). */
+    resourceId?: string;
+    /** Optional optimistic concurrency version used by the scoped store contract. */
+    version?: number;
 }
 
 export interface QrpcTaskBeginResult {
     created: boolean;
     record: QrpcTaskRecord;
+}
+
+/** Versioned canonical argument digest. */
+export interface QrpcTaskDigest {
+    readonly version: number;
+    readonly value: string;
+}
+
+export type QrpcScopedTaskBeginStatus = 'created' | 'existing' | 'conflict';
+
+export interface QrpcScopedTaskBeginResult {
+    readonly status: QrpcScopedTaskBeginStatus;
+    readonly record?: QrpcTaskRecord;
+    readonly digest?: QrpcTaskDigest;
+}
+
+export interface QrpcTaskUpdateCondition {
+    readonly expectedVersion?: number;
+    readonly expectedStatuses?: readonly QrpcTaskStatus[];
+}
+
+export interface QrpcTaskReservation {
+    readonly records?: number;
+    readonly resultBytes?: number;
+}
+
+/**
+ * Frozen Phase 2 task store contract. Implementations must use composite
+ * [scope, taskId] / [scope, service, method, key] indexes and atomic begin/CAS
+ * updates. The Phase 1 QrpcTaskStore remains available for compatibility.
+ */
+export interface QrpcScopedTaskStore {
+    begin(
+        scope: string,
+        record: QrpcTaskRecord,
+        digest?: QrpcTaskDigest,
+    ): Promise<QrpcScopedTaskBeginResult> | QrpcScopedTaskBeginResult;
+    get(scope: string, taskId: string): Promise<QrpcTaskRecord | undefined> | QrpcTaskRecord | undefined;
+    update(
+        scope: string,
+        taskId: string,
+        condition: QrpcTaskUpdateCondition,
+        patch: Partial<QrpcTaskRecord>,
+    ): Promise<QrpcTaskRecord | undefined> | QrpcTaskRecord | undefined;
+    findByIdempotency(
+        scope: string,
+        service: string,
+        method: string,
+        idempotencyKey: string,
+    ): Promise<{ record: QrpcTaskRecord; digest?: QrpcTaskDigest } | undefined>
+        | { record: QrpcTaskRecord; digest?: QrpcTaskDigest }
+        | undefined;
+    deleteResult(scope: string, taskId: string): Promise<void> | void;
+    releaseIdempotency(
+        scope: string,
+        service: string,
+        method: string,
+        idempotencyKey: string,
+    ): Promise<void> | void;
+    purgeExpired(now?: number): Promise<void> | void;
+    reserve?(reservation: QrpcTaskReservation): Promise<void> | void;
+    release?(reservation: QrpcTaskReservation): Promise<void> | void;
 }
 
 /**
@@ -70,6 +137,8 @@ export class InMemoryTaskStore implements QrpcTaskStore {
     private readonly tasks = new Map<string, QrpcTaskRecord>();
     private readonly idempotency = new Map<string, string>();
 
+    constructor(private readonly clock: () => number = () => Date.now()) { }
+
     public begin(record: QrpcTaskRecord): QrpcTaskBeginResult {
         if (this.tasks.has(record.taskId)) {
             return { created: false, record: this.tasks.get(record.taskId)! };
@@ -96,7 +165,7 @@ export class InMemoryTaskStore implements QrpcTaskStore {
         if (!record) {
             return;
         }
-        Object.assign(record, patch, { updatedAt: Date.now() });
+        Object.assign(record, patch, { updatedAt: this.clock() });
     }
 
     public delete(taskId: string): void {
@@ -112,7 +181,7 @@ export class InMemoryTaskStore implements QrpcTaskStore {
         return taskId ? this.tasks.get(taskId) : undefined;
     }
 
-    public purgeExpired(now: number = Date.now()): void {
+    public purgeExpired(now: number = this.clock()): void {
         for (const [taskId, record] of this.tasks) {
             if (record.expiresAt !== undefined && record.expiresAt <= now) {
                 this.tasks.delete(taskId);
@@ -133,6 +202,8 @@ export interface QrpcTaskRegistryOptions {
     defaultWaitTimeoutMs?: number;
     /** Poll interval while waiting on external stores. Default 25ms. */
     pollIntervalMs?: number;
+    /** Injectable clock for TTL/expiry behavior. Defaults to Date.now. */
+    clock?: () => number;
 }
 
 const isTerminal = (status: QrpcTaskStatus): boolean => {
@@ -156,14 +227,20 @@ export class QrpcTaskRegistry {
     private readonly taskTtlMs: number;
     private readonly defaultWaitTimeoutMs: number;
     private readonly pollIntervalMs: number;
+    private readonly clock: () => number;
     private readonly inflight = new Map<string, { controller: AbortController }>();
 
     constructor(options: QrpcTaskRegistryOptions = {}) {
-        this.store = options.store ?? new InMemoryTaskStore();
+        this.clock = options.clock ?? (() => Date.now());
+        this.store = options.store ?? new InMemoryTaskStore(this.clock);
         this.idGenerator = options.idGenerator ?? new SequentialTaskIdGenerator();
         this.taskTtlMs = options.taskTtlMs ?? 5 * 60 * 1000;
         this.defaultWaitTimeoutMs = options.defaultWaitTimeoutMs ?? 30000;
         this.pollIntervalMs = options.pollIntervalMs ?? 25;
+    }
+
+    private now(): number {
+        return this.clock();
     }
 
     public get taskStore(): QrpcTaskStore {
@@ -175,9 +252,10 @@ export class QrpcTaskRegistry {
         call: QrpcCallContext,
         executor: () => Promise<rpcResponse>,
     ): Promise<rpcResponse> {
-        const now = Date.now();
+        const now = this.now();
         const idempotencyKey = call.idempotencyKey;
-        const owner = call.user?.id ?? call.meta?.owner;
+        // Never derive ownership from client-controlled metadata.
+        const owner = call.user?.id;
 
         let existing: QrpcTaskRecord | undefined;
         if (idempotencyKey && this.store.findByIdempotencyKey) {
@@ -188,6 +266,7 @@ export class QrpcTaskRegistry {
 
         if (existing) {
             call.taskId = existing.taskId;
+            markCallReplayed(call);
             return this.replayOrWait(existing, call);
         }
 
@@ -214,6 +293,7 @@ export class QrpcTaskRegistry {
         const begun = await this.store.begin(record);
         if (!begun.created) {
             call.taskId = begun.record.taskId;
+            markCallReplayed(call);
             return this.replayOrWait(begun.record, call);
         }
 
@@ -303,7 +383,7 @@ export class QrpcTaskRegistry {
 
     private waitTimeout(call: QrpcCallContext): number {
         if (call.deadline !== undefined) {
-            return Math.max(1, call.deadline - Date.now());
+            return Math.max(1, call.deadline - this.now());
         }
         return this.defaultWaitTimeoutMs;
     }
@@ -315,7 +395,7 @@ export class QrpcTaskRegistry {
     ): Promise<void> {
         await this.store.update(taskId, {
             status,
-            expiresAt: Date.now() + this.taskTtlMs,
+            expiresAt: this.now() + this.taskTtlMs,
             ...patch,
         });
     }
@@ -329,7 +409,7 @@ export class QrpcTaskRegistry {
             return undefined;
         }
         this.checkOwner(record, owner);
-        if (record.expiresAt !== undefined && record.expiresAt <= Date.now()) {
+        if (record.expiresAt !== undefined && record.expiresAt <= this.now()) {
             return { ...record, status: 'expired' };
         }
         return record;
@@ -376,7 +456,7 @@ export class QrpcTaskRegistry {
 
     public async wait(taskId: string, timeoutMs?: number): Promise<QrpcTaskRecord> {
         const waitMs = timeoutMs ?? this.defaultWaitTimeoutMs;
-        const deadline = Date.now() + waitMs;
+        const deadline = this.now() + waitMs;
 
         while (true) {
             if (this.store.purgeExpired) {
@@ -390,13 +470,13 @@ export class QrpcTaskRegistry {
                     origin: 'remote',
                 });
             }
-            if (record.expiresAt !== undefined && record.expiresAt <= Date.now()) {
+            if (record.expiresAt !== undefined && record.expiresAt <= this.now()) {
                 return { ...record, status: 'expired' };
             }
             if (isTerminal(record.status)) {
                 return record;
             }
-            if (Date.now() >= deadline) {
+            if (this.now() >= deadline) {
                 throw new QrpcError({
                     code: QrpcErrorCode.TIMEOUT,
                     message: `Task '${taskId}' wait timeout after ${waitMs}ms.`,
@@ -418,12 +498,17 @@ export class QrpcTaskRegistry {
     }
 }
 
+const currentTaskOwner = (): string | undefined => {
+    const call = getRpcCallContext();
+    return call?.user?.id;
+};
+
 /** Built-in task service, register it under {@link QRPC_TASK_SERVICE}. */
 export class QrpcTaskService {
     constructor(private readonly registry: QrpcTaskRegistry) { }
 
     async get(taskId: string): Promise<QrpcTaskRecord> {
-        const record = await this.registry.get(taskId, this.owner());
+        const record = await this.registry.get(taskId, currentTaskOwner());
         if (!record) {
             throw new QrpcError({
                 code: QrpcErrorCode.TASK_NOT_FOUND,
@@ -435,7 +520,7 @@ export class QrpcTaskService {
     }
 
     async getByIdempotencyKey(idempotencyKey: string): Promise<QrpcTaskRecord> {
-        const record = await this.registry.getByIdempotencyKey(idempotencyKey, this.owner());
+        const record = await this.registry.getByIdempotencyKey(idempotencyKey, currentTaskOwner());
         if (!record) {
             throw new QrpcError({
                 code: QrpcErrorCode.TASK_NOT_FOUND,
@@ -447,15 +532,10 @@ export class QrpcTaskService {
     }
 
     async cancel(taskId: string): Promise<QrpcTaskRecord> {
-        return this.registry.cancel(taskId, this.owner());
+        return this.registry.cancel(taskId, currentTaskOwner());
     }
 
     async wait(taskId: string, timeoutMs?: number): Promise<QrpcTaskRecord> {
         return this.registry.wait(taskId, timeoutMs);
-    }
-
-    private owner(): string | undefined {
-        const call = getRpcCallContext();
-        return call?.user?.id ?? call?.meta?.owner;
     }
 }

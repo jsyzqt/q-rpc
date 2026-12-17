@@ -48,6 +48,8 @@ export interface QrpcSendOptions {
     meta?: Record<string, any>;
 }
 
+export type QrpcCallKind = 'call' | 'notify';
+
 /** Structured context for the current call, available via getRpcCallContext(). */
 export interface QrpcCallContext {
     requestId: string;
@@ -61,6 +63,21 @@ export interface QrpcCallContext {
     meta?: Record<string, any>;
     user?: any;
     startedAt: number;
+    /** Trusted, server-built per-request identity snapshot (when policy is configured). */
+    context?: any;
+    /** Call vs one-way notification. */
+    kind?: QrpcCallKind;
+    /** Immutable copy of the request arguments. */
+    readonly args?: readonly unknown[];
+}
+
+/** Result of resolving a request to its canonical service/method route. */
+export interface QrpcResolvedRoute {
+    /** Canonical service identity (never an unknown alias in protected mode). */
+    readonly service: string;
+    readonly method: string;
+    readonly found: boolean;
+    readonly callable: boolean;
 }
 
 /**
@@ -70,6 +87,13 @@ export interface QrpcCallContext {
 export interface QrpcDispatcher {
     checkRequestType(reqData: rpcRequest): boolean;
     parseMethod(reqData: rpcRequest, ...args: any[]): Promise<rpcResponse>;
+    /**
+     * Resolve the canonical route without executing any business method.
+     * Required for custom dispatchers in protected mode.
+     */
+    resolveRoute?(reqData: rpcRequest): QrpcResolvedRoute | Promise<QrpcResolvedRoute>;
+    /** Optional recursive check that route resolution is available. */
+    validatePolicySupport?(): void;
 }
 
 export type QrpcTransportType = 'http' | 'websocket';
