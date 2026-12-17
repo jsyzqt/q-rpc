@@ -6,7 +6,9 @@ const errors_1 = require("../errors");
 const wsFrame_1 = require("../utils/wsFrame");
 const random_id_1 = require("../utils/random-id");
 const dispatch_1 = require("./dispatch");
+const tasks_1 = require("../tasks");
 const metrics_1 = require("../metrics");
+const redaction_1 = require("../utils/redaction");
 const policy_1 = require("../policy");
 const wsProtocol_1 = require("../wsProtocol");
 const cancelStatusForResponse = (response) => {
@@ -20,14 +22,17 @@ const cancelStatusForResponse = (response) => {
     return 'cancelled';
 };
 class WsConnection {
-    constructor(socket, req, pushTimeout, maxPendingPushes) {
+    constructor(socket, req, pushTimeout, maxPendingPushes, streamLimits) {
         this.socket = socket;
         this.req = req;
         this.pushTimeout = pushTimeout;
         this.maxPendingPushes = maxPendingPushes;
+        this.streamLimits = streamLimits;
         this.id = (0, random_id_1.getUniqueID)();
         this.alive = true;
         this.inflight = new Map();
+        this.pendingCallIds = new Set();
+        this.notifyInFlight = 0;
         this.pending = new Map();
         this.streams = new Map();
         // Serialize sends per connection; awaiting the socket send callback applies
@@ -86,45 +91,151 @@ class WsConnection {
             args,
         });
     }
+    releaseStream(state) {
+        var _a;
+        if (state.released) {
+            return;
+        }
+        state.released = true;
+        if (state.idleTimer !== undefined) {
+            clearTimeout(state.idleTimer);
+            state.idleTimer = undefined;
+        }
+        (_a = this.streamLimits) === null || _a === void 0 ? void 0 : _a.release();
+    }
+    closeStreamState(id, state) {
+        if (state.closed) {
+            return;
+        }
+        state.closed = true;
+        this.streams.delete(id);
+        this.releaseStream(state);
+    }
+    resetStreamIdleTimer(id, state, seqRef) {
+        if (!this.streamLimits || this.streamLimits.idleTimeoutMs <= 0) {
+            return;
+        }
+        if (state.idleTimer !== undefined) {
+            clearTimeout(state.idleTimer);
+        }
+        state.idleTimer = setTimeout(() => {
+            if (state.closed) {
+                return;
+            }
+            const error = {
+                code: errors_1.QrpcErrorCode.TIMEOUT,
+                message: 'Stream idle timeout.',
+                origin: 'transport',
+            };
+            this.closeStreamState(id, state);
+            void this.send({
+                v: wsProtocol_1.QRPC_PROTOCOL_VERSION,
+                type: 'stream-end',
+                id,
+                seq: seqRef.value,
+                error,
+            }).catch(() => undefined);
+        }, this.streamLimits.idleTimeoutMs);
+        if (typeof state.idleTimer.unref === 'function') {
+            state.idleTimer.unref();
+        }
+    }
     openStream(meta) {
+        var _a, _b;
+        const limits = this.streamLimits;
+        if (limits) {
+            if (limits.maxStreams > 0 && this.streams.size >= limits.maxStreams) {
+                (_a = limits.onReject) === null || _a === void 0 ? void 0 : _a.call(limits, 'max_streams_connection');
+                throw new errors_1.QrpcError({
+                    code: errors_1.QrpcErrorCode.OVERLOADED,
+                    message: 'Too many active streams on this connection.',
+                    origin: 'transport',
+                });
+            }
+            if (!limits.acquire()) {
+                (_b = limits.onReject) === null || _b === void 0 ? void 0 : _b.call(limits, 'max_streams_process');
+                throw new errors_1.QrpcError({
+                    code: errors_1.QrpcErrorCode.OVERLOADED,
+                    message: 'Too many active streams.',
+                    origin: 'transport',
+                });
+            }
+        }
         const id = `stream_${(0, random_id_1.getUniqueID)()}`;
         let seq = 0;
-        const state = { closed: false };
+        const seqRef = { value: 0 };
+        const state = { closed: false, released: false, bufferedBytes: 0 };
         this.streams.set(id, state);
+        this.resetStreamIdleTimer(id, state, seqRef);
         void this.send({
             v: wsProtocol_1.QRPC_PROTOCOL_VERSION,
             type: 'stream-open',
             id,
             meta,
         }).catch(() => {
-            state.closed = true;
-            this.streams.delete(id);
+            this.closeStreamState(id, state);
         });
         return {
             id,
             write: async (data) => {
+                var _a;
+                var _b;
                 if (state.closed) {
                     return;
                 }
-                await this.send({
-                    v: wsProtocol_1.QRPC_PROTOCOL_VERSION,
-                    type: 'stream-data',
-                    id,
-                    seq: seq++,
-                    data,
-                });
+                const bytes = (0, tasks_1.estimateTaskResultBytes)(data);
+                const maxBuffered = (_b = limits === null || limits === void 0 ? void 0 : limits.maxBufferedBytes) !== null && _b !== void 0 ? _b : 0;
+                if (maxBuffered > 0 && state.bufferedBytes + bytes > maxBuffered) {
+                    const error = {
+                        code: errors_1.QrpcErrorCode.OVERLOADED,
+                        message: 'Stream buffer limit exceeded.',
+                        origin: 'transport',
+                    };
+                    this.closeStreamState(id, state);
+                    (_a = limits === null || limits === void 0 ? void 0 : limits.onReject) === null || _a === void 0 ? void 0 : _a.call(limits, 'max_stream_buffer');
+                    await this.send({
+                        v: wsProtocol_1.QRPC_PROTOCOL_VERSION,
+                        type: 'stream-end',
+                        id,
+                        seq: seqRef.value,
+                        error,
+                    }).catch(() => undefined);
+                    throw new errors_1.QrpcError({
+                        code: errors_1.QrpcErrorCode.OVERLOADED,
+                        message: 'Stream buffer limit exceeded.',
+                        origin: 'transport',
+                    });
+                }
+                state.bufferedBytes += bytes;
+                this.resetStreamIdleTimer(id, state, seqRef);
+                const currentSeq = seq++;
+                seqRef.value = seq;
+                try {
+                    await this.send({
+                        v: wsProtocol_1.QRPC_PROTOCOL_VERSION,
+                        type: 'stream-data',
+                        id,
+                        seq: currentSeq,
+                        data,
+                    });
+                }
+                finally {
+                    state.bufferedBytes = Math.max(0, state.bufferedBytes - bytes);
+                    if (!state.closed) {
+                        this.resetStreamIdleTimer(id, state, seqRef);
+                    }
+                }
             },
             end: async (error) => {
                 if (state.closed) {
                     return;
                 }
-                state.closed = true;
-                this.streams.delete(id);
+                this.closeStreamState(id, state);
                 await this.send({
                     v: wsProtocol_1.QRPC_PROTOCOL_VERSION,
                     type: 'stream-end',
                     id,
-                    seq,
+                    seq: seqRef.value,
                     error,
                 });
             },
@@ -133,8 +244,7 @@ class WsConnection {
     handleStreamCancel(id) {
         const state = this.streams.get(id);
         if (state) {
-            state.closed = true;
-            this.streams.delete(id);
+            this.closeStreamState(id, state);
         }
     }
     get pendingCount() {
@@ -186,8 +296,8 @@ class WsConnection {
             entry.reject(reason);
         }
         this.pending.clear();
-        for (const state of this.streams.values()) {
-            state.closed = true;
+        for (const [id, state] of this.streams) {
+            this.closeStreamState(id, state);
         }
         this.streams.clear();
         // End request-level waits on disconnect, but do not confuse this with
@@ -225,11 +335,16 @@ class WsConnection {
  */
 class QrpcWsServer {
     constructor(qrpcServer, options = {}) {
-        var _a, _b, _c, _d, _e;
+        var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l, _m, _o, _p;
         this.qrpcServer = qrpcServer;
         this.type = 'websocket';
         this.supportsServerPush = true;
         this.connections = new Map();
+        this.callQueue = [];
+        this.queuedCallBytes = 0;
+        this.queuedByConnection = new Map();
+        this.activeOperations = 0;
+        this.activeStreams = 0;
         (0, policy_1.validatePolicyOptions)(options, qrpcServer);
         this.createContext = options.createContext;
         this.verifyClient = options.verifyClient;
@@ -237,7 +352,32 @@ class QrpcWsServer {
         this.pushTimeout = (_a = options.pushTimeout) !== null && _a !== void 0 ? _a : 30000;
         this.maxPendingPushes = (_b = options.maxPendingPushes) !== null && _b !== void 0 ? _b : 1024;
         this.maxConcurrentCalls = (_c = options.maxConcurrentCalls) !== null && _c !== void 0 ? _c : 32;
-        this.heartbeatInterval = (_d = options.heartbeatInterval) !== null && _d !== void 0 ? _d : 0;
+        this.maxProcessConcurrentCalls = (_d = options.maxProcessConcurrentCalls) !== null && _d !== void 0 ? _d : 1024;
+        this.maxQueuedCalls = (_e = options.maxQueuedCalls) !== null && _e !== void 0 ? _e : 64;
+        this.maxQueuedBytes = (_f = options.maxQueuedBytes) !== null && _f !== void 0 ? _f : 4 * 1024 * 1024;
+        this.maxProcessQueuedCalls = (_g = options.maxProcessQueuedCalls) !== null && _g !== void 0 ? _g : 512;
+        this.maxProcessQueuedBytes = (_h = options.maxProcessQueuedBytes) !== null && _h !== void 0 ? _h : 16 * 1024 * 1024;
+        this.maxStreamsPerConnection = (_j = options.maxStreamsPerConnection) !== null && _j !== void 0 ? _j : 16;
+        this.maxProcessStreams = (_k = options.maxProcessStreams) !== null && _k !== void 0 ? _k : 256;
+        this.maxStreamBufferedBytes = (_l = options.maxStreamBufferedBytes) !== null && _l !== void 0 ? _l : 1024 * 1024;
+        this.streamIdleTimeoutMs = (_m = options.streamIdleTimeoutMs) !== null && _m !== void 0 ? _m : 30000;
+        for (const [name, value] of [
+            ['maxConcurrentCalls', this.maxConcurrentCalls],
+            ['maxProcessConcurrentCalls', this.maxProcessConcurrentCalls],
+            ['maxQueuedCalls', this.maxQueuedCalls],
+            ['maxQueuedBytes', this.maxQueuedBytes],
+            ['maxProcessQueuedCalls', this.maxProcessQueuedCalls],
+            ['maxProcessQueuedBytes', this.maxProcessQueuedBytes],
+            ['maxStreamsPerConnection', this.maxStreamsPerConnection],
+            ['maxProcessStreams', this.maxProcessStreams],
+            ['maxStreamBufferedBytes', this.maxStreamBufferedBytes],
+            ['streamIdleTimeoutMs', this.streamIdleTimeoutMs],
+        ]) {
+            if (!Number.isFinite(value) || value < 0) {
+                throw new Error(`${name} must be a non-negative finite number.`);
+            }
+        }
+        this.heartbeatInterval = (_o = options.heartbeatInterval) !== null && _o !== void 0 ? _o : 0;
         this.taskRegistry = options.taskRegistry;
         this.metrics = options.metrics;
         this.policy = options.policy;
@@ -245,6 +385,8 @@ class QrpcWsServer {
         this.policyMode = options.policyMode;
         this.policyTimeoutMs = options.policyTimeoutMs;
         this.afterCallTimeoutMs = options.afterCallTimeoutMs;
+        this.maxAuditQueue = options.maxAuditQueue;
+        this.logger = options.logger;
         if (options.wss) {
             this.wss = options.wss;
             this.ownsWss = false;
@@ -252,7 +394,7 @@ class QrpcWsServer {
         else {
             this.wss = new ws_1.WebSocketServer({
                 server: options.server,
-                path: (_e = options.path) !== null && _e !== void 0 ? _e : '/rpc',
+                path: (_p = options.path) !== null && _p !== void 0 ? _p : '/rpc',
                 maxPayload: options.maxPayload,
                 perMessageDeflate: options.perMessageDeflate,
                 verifyClient: (info) => this.verifyHandshake({
@@ -349,8 +491,7 @@ class QrpcWsServer {
         };
     }
     emitConnectionGauge() {
-        var _a, _b;
-        (_b = (_a = this.metrics) === null || _a === void 0 ? void 0 : _a.onMetric) === null || _b === void 0 ? void 0 : _b.call(_a, {
+        (0, metrics_1.emitQrpcMetric)(this.metrics, {
             name: metrics_1.QrpcMetricName.CONNECTIONS,
             type: 'gauge',
             value: this.connections.size,
@@ -359,7 +500,7 @@ class QrpcWsServer {
         });
     }
     onConnection(socket, req) {
-        var _a, _b, _c;
+        var _a;
         if (!this.verifyHandshake({
             origin: req.headers.origin,
             secure: !!req.socket.encrypted,
@@ -373,7 +514,34 @@ class QrpcWsServer {
             }
             return;
         }
-        const connection = new WsConnection(socket, req, this.pushTimeout, this.maxPendingPushes);
+        const connection = new WsConnection(socket, req, this.pushTimeout, this.maxPendingPushes, {
+            maxStreams: this.maxStreamsPerConnection,
+            maxBufferedBytes: this.maxStreamBufferedBytes,
+            idleTimeoutMs: this.streamIdleTimeoutMs,
+            acquire: () => {
+                if (this.maxProcessStreams > 0 && this.activeStreams >= this.maxProcessStreams) {
+                    return false;
+                }
+                this.activeStreams++;
+                return true;
+            },
+            release: () => {
+                this.activeStreams = Math.max(0, this.activeStreams - 1);
+            },
+            onReject: reason => {
+                (0, metrics_1.emitQrpcMetric)(this.metrics, {
+                    name: metrics_1.QrpcMetricName.STREAM_REJECTED_TOTAL,
+                    type: 'counter',
+                    value: 1,
+                    labels: { transport: 'websocket', reason },
+                    timestamp: Date.now(),
+                });
+                (0, redaction_1.emitQrpcLog)(this.logger, 'warn', 'Stream request rejected.', {
+                    transport: 'websocket',
+                    reason,
+                });
+            },
+        });
         try {
             connection.context = (_a = this.createContext) === null || _a === void 0 ? void 0 : _a.call(this, socket, req, connection);
         }
@@ -387,7 +555,7 @@ class QrpcWsServer {
             return;
         }
         this.connections.set(connection.id, connection);
-        (_c = (_b = this.metrics) === null || _b === void 0 ? void 0 : _b.onMetric) === null || _c === void 0 ? void 0 : _c.call(_b, {
+        (0, metrics_1.emitQrpcMetric)(this.metrics, {
             name: metrics_1.QrpcMetricName.CONNECTIONS_TOTAL,
             type: 'counter',
             value: 1,
@@ -402,6 +570,7 @@ class QrpcWsServer {
         });
         socket.on('error', () => {
             this.connections.delete(connection.id);
+            this.removeQueuedForConnection(connection);
             this.emitConnectionGauge();
             connection.rejectAll(new errors_1.QrpcError({
                 code: errors_1.QrpcErrorCode.CONNECTION_CLOSED,
@@ -411,6 +580,7 @@ class QrpcWsServer {
         });
         socket.on('close', () => {
             this.connections.delete(connection.id);
+            this.removeQueuedForConnection(connection);
             this.emitConnectionGauge();
             connection.rejectAll(new errors_1.QrpcError({
                 code: errors_1.QrpcErrorCode.CONNECTION_CLOSED,
@@ -448,8 +618,10 @@ class QrpcWsServer {
     }
     async handleMessage(connection, data) {
         let message;
+        let frameBytes = 0;
         try {
             const bytes = await (0, wsFrame_1.toUint8Array)(data);
+            frameBytes = bytes.byteLength;
             message = (0, wsFrame_1.decodeFrame)(bytes);
         }
         catch (e) {
@@ -475,10 +647,10 @@ class QrpcWsServer {
                 connection.handleResult(message.id, message);
                 return;
             case 'call':
-                await this.handleCall(connection, message);
+                await this.handleCall(connection, message, frameBytes);
                 return;
             case 'notify':
-                this.handleNotify(connection, message);
+                this.handleNotify(connection, message, frameBytes);
                 return;
             case 'cancel':
                 await this.handleCancel(connection, message);
@@ -500,10 +672,91 @@ class QrpcWsServer {
                 return;
         }
     }
-    async handleCall(connection, message) {
-        var _a, _b, _c;
-        var _d, _e;
-        if (connection.inflight.has(message.id)) {
+    canStartOperation(connection) {
+        if (this.maxConcurrentCalls > 0
+            && connection.inflight.size + connection.notifyInFlight >= this.maxConcurrentCalls) {
+            return false;
+        }
+        if (this.maxProcessConcurrentCalls > 0
+            && this.activeOperations >= this.maxProcessConcurrentCalls) {
+            return false;
+        }
+        return true;
+    }
+    emitOverloaded(connection, message, kind, reason) {
+        const metricName = kind === 'notify'
+            ? metrics_1.QrpcMetricName.NOTIFY_REJECTED_TOTAL
+            : metrics_1.QrpcMetricName.OVERLOADED_REJECTED_TOTAL;
+        (0, metrics_1.emitQrpcMetric)(this.metrics, {
+            name: metricName,
+            type: 'counter',
+            value: 1,
+            labels: { transport: 'websocket', kind, reason },
+            timestamp: Date.now(),
+        });
+        (0, redaction_1.emitQrpcLog)(this.logger, 'warn', 'Inbound request rejected due to resource limits.', {
+            transport: 'websocket',
+            connectionId: connection.id,
+            requestId: message.id,
+            method: message.method,
+            kind,
+            reason,
+        });
+    }
+    removeQueuedCall(connection, id) {
+        const index = this.callQueue.findIndex(item => item.connection === connection && item.message.id === id);
+        if (index < 0) {
+            return false;
+        }
+        const [removed] = this.callQueue.splice(index, 1);
+        this.queuedCallBytes = Math.max(0, this.queuedCallBytes - removed.bytes);
+        const counters = this.queuedByConnection.get(connection);
+        if (counters) {
+            counters.count = Math.max(0, counters.count - 1);
+            counters.bytes = Math.max(0, counters.bytes - removed.bytes);
+            if (counters.count === 0) {
+                this.queuedByConnection.delete(connection);
+            }
+        }
+        connection.pendingCallIds.delete(id);
+        return true;
+    }
+    removeQueuedForConnection(connection) {
+        for (let i = this.callQueue.length - 1; i >= 0; i--) {
+            if (this.callQueue[i].connection === connection) {
+                const [removed] = this.callQueue.splice(i, 1);
+                this.queuedCallBytes = Math.max(0, this.queuedCallBytes - removed.bytes);
+                connection.pendingCallIds.delete(removed.message.id);
+            }
+        }
+        this.queuedByConnection.delete(connection);
+    }
+    dequeueQueuedCall(connection, bytes) {
+        this.queuedCallBytes = Math.max(0, this.queuedCallBytes - bytes);
+        const counters = this.queuedByConnection.get(connection);
+        if (counters) {
+            counters.count = Math.max(0, counters.count - 1);
+            counters.bytes = Math.max(0, counters.bytes - bytes);
+            if (counters.count === 0) {
+                this.queuedByConnection.delete(connection);
+            }
+        }
+    }
+    drainCallQueue() {
+        while (this.callQueue.length > 0) {
+            const next = this.callQueue[0];
+            if (next.connection.socket.readyState !== ws_1.WebSocket.OPEN
+                || !this.canStartOperation(next.connection)) {
+                break;
+            }
+            this.callQueue.shift();
+            this.dequeueQueuedCall(next.connection, next.bytes);
+            void this.startCall(next.connection, next.message).catch(() => undefined);
+        }
+    }
+    async handleCall(connection, message, frameBytes = 0) {
+        var _a;
+        if (connection.pendingCallIds.has(message.id) || connection.inflight.has(message.id)) {
             await connection.sendResult(message.id, {
                 isErr: true,
                 error: {
@@ -514,17 +767,39 @@ class QrpcWsServer {
             });
             return;
         }
-        if (connection.inflight.size >= this.maxConcurrentCalls) {
+        if (this.canStartOperation(connection)) {
+            connection.pendingCallIds.add(message.id);
+            await this.startCall(connection, message);
+            return;
+        }
+        const counters = (_a = this.queuedByConnection.get(connection)) !== null && _a !== void 0 ? _a : { count: 0, bytes: 0 };
+        const exceedsQueue = (this.maxQueuedCalls > 0 && counters.count >= this.maxQueuedCalls)
+            || (this.maxQueuedBytes > 0 && counters.bytes + frameBytes > this.maxQueuedBytes)
+            || (this.maxProcessQueuedCalls > 0 && this.callQueue.length >= this.maxProcessQueuedCalls)
+            || (this.maxProcessQueuedBytes > 0 && this.queuedCallBytes + frameBytes > this.maxProcessQueuedBytes);
+        if (exceedsQueue) {
+            this.emitOverloaded(connection, message, 'call', 'queue_full');
             await connection.sendResult(message.id, {
                 isErr: true,
                 error: {
                     code: errors_1.QrpcErrorCode.OVERLOADED,
-                    message: `Too many concurrent calls (${connection.inflight.size}).`,
+                    message: 'Server is overloaded; call queue is full.',
                     origin: 'remote',
                 },
             });
             return;
         }
+        counters.count++;
+        counters.bytes += frameBytes;
+        this.queuedByConnection.set(connection, counters);
+        this.callQueue.push({ connection, message, bytes: frameBytes });
+        this.queuedCallBytes += frameBytes;
+        connection.pendingCallIds.add(message.id);
+    }
+    async startCall(connection, message) {
+        var _a, _b, _c;
+        var _d, _e;
+        this.activeOperations++;
         const controller = new AbortController();
         const supportsCancelling = Array.isArray(message.capabilities)
             && message.capabilities.includes(wsProtocol_1.QRPC_CANCEL_CANCELLING_CAPABILITY);
@@ -566,6 +841,8 @@ class QrpcWsServer {
                 policyMode: this.policyMode,
                 policyTimeoutMs: this.policyTimeoutMs,
                 afterCallTimeoutMs: this.afterCallTimeoutMs,
+                maxAuditQueue: this.maxAuditQueue,
+                logger: this.logger,
                 kind: 'call',
                 policyInput,
             });
@@ -599,10 +876,19 @@ class QrpcWsServer {
         }
         finally {
             connection.inflight.delete(message.id);
+            connection.pendingCallIds.delete(message.id);
+            this.activeOperations = Math.max(0, this.activeOperations - 1);
+            this.drainCallQueue();
         }
     }
-    handleNotify(connection, message) {
+    handleNotify(connection, message, frameBytes = 0) {
         var _a, _b;
+        if (!this.canStartOperation(connection)) {
+            this.emitOverloaded(connection, message, 'notify', 'concurrency_full');
+            return;
+        }
+        connection.notifyInFlight++;
+        this.activeOperations++;
         const request = {
             mjRPCClient: '2.0',
             method: message.method,
@@ -629,14 +915,29 @@ class QrpcWsServer {
             policyMode: this.policyMode,
             policyTimeoutMs: this.policyTimeoutMs,
             afterCallTimeoutMs: this.afterCallTimeoutMs,
+            maxAuditQueue: this.maxAuditQueue,
+            logger: this.logger,
             kind: 'notify',
             policyInput,
-        }).catch(() => undefined);
+        }).catch(() => undefined).finally(() => {
+            connection.notifyInFlight = Math.max(0, connection.notifyInFlight - 1);
+            this.activeOperations = Math.max(0, this.activeOperations - 1);
+            this.drainCallQueue();
+        });
     }
     async handleCancel(connection, message) {
         var _a;
         const entry = connection.inflight.get(message.id);
         if (!entry) {
+            if (this.removeQueuedCall(connection, message.id)) {
+                await connection.sendRaw({
+                    v: wsProtocol_1.QRPC_PROTOCOL_VERSION,
+                    type: 'cancel-ack',
+                    id: message.id,
+                    status: 'cancelled',
+                });
+                return;
+            }
             await connection.sendRaw({
                 v: wsProtocol_1.QRPC_PROTOCOL_VERSION,
                 type: 'cancel-ack',

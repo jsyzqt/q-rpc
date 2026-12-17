@@ -13,8 +13,11 @@ export type { HttpServerTransportOptions } from './remote-channel/httpServer';
 export { QrpcWsServer } from './remote-channel/wsServer';
 export type { QrpcConnection, QrpcWsServerOptions, QrpcWsVerifyInfo } from './remote-channel/wsServer';
 export type { QrpcDispatcher, QrpcResolvedRoute, QrpcCallKind, QrpcCallContext, QrpcServerTransport, QrpcTransportType, QrpcMessage, QrpcCallMessage, QrpcResultMessage, rpcRequest, rpcResponse, } from './interfaces';
-export { validatePolicyOptions } from './policy';
-export type { Awaitable, Call, Outcome, QrpcDirectPolicyInput, QrpcHttpPolicyInput, QrpcPolicyMode, QrpcPolicyOptions, QrpcWsPolicyInput, ServerPolicy, TaskAction, TaskPolicy, TaskRef, } from './policy';
+export { validatePolicyOptions, getPolicyAuditQueueStats } from './policy';
+export type { Awaitable, Call, Outcome, QrpcAuditQueueStats, QrpcDirectPolicyInput, QrpcHttpPolicyInput, QrpcPolicyMode, QrpcPolicyOptions, QrpcWsPolicyInput, ServerPolicy, TaskAction, TaskPolicy, TaskRef, } from './policy';
+export { emitQrpcLog, sanitizeValue, redactText } from './utils/redaction';
+export type { QrpcLogEvent, QrpcLogger } from './utils/redaction';
+export { computeTaskDigest, canonicalizeTaskArgs, taskDigestsEqual, TASK_DIGEST_VERSION } from './utils/taskDigest';
 export { createServerTransport } from './transport-server';
 export type { HttpTransportServerOptions, ServerTransportOptions, WebSocketTransportServerOptions, } from './transport-server';
 //# sourceMappingURL=server.d.ts.map

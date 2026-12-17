@@ -20,11 +20,12 @@ export { QrpcParser } from './remote-channel/qrpcParser';
 export type { QrpcRequestHandler, QrpcBodyParserOptions, QrpcMultipartOptions, QrpcParserDispatchOptions, QrpcUploadLimits, QrpcNextFunction } from './remote-channel/qrpcParser';
 export { dispatchCall, dispatchRequest, rpcErrorResponse } from './remote-channel/dispatch';
 
-export { validatePolicyOptions } from './policy';
+export { validatePolicyOptions, getPolicyAuditQueueStats } from './policy';
 export type {
     Awaitable,
     Call,
     Outcome,
+    QrpcAuditQueueStats,
     QrpcDirectPolicyInput,
     QrpcHttpPolicyInput,
     QrpcPolicyMode,
@@ -35,6 +36,9 @@ export type {
     TaskPolicy,
     TaskRef,
 } from './policy';
+export { emitQrpcLog, sanitizeValue, redactText } from './utils/redaction';
+export type { QrpcLogEvent, QrpcLogger } from './utils/redaction';
+export { computeTaskDigest, canonicalizeTaskArgs, taskDigestsEqual, TASK_DIGEST_VERSION } from './utils/taskDigest';
 export * as BinaryCodec from './utils/binaryCodec';
 export * as WsFrame from './utils/wsFrame';
 

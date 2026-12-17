@@ -168,6 +168,7 @@ export interface QrpcScopedTaskStore {
     purgeExpired(now?: number): Promise<void> | void;
     reserve?(reservation: QrpcTaskReservation): Promise<void> | void;
     release?(reservation: QrpcTaskReservation): Promise<void> | void;
+    stats?(): { records: number; resultBytes: number };
 }
 
 /**
@@ -213,6 +214,83 @@ const resultDeadlineOf = (record: QrpcTaskRecord): number | undefined => {
 
 const idempotencyDeadlineOf = (record: QrpcTaskRecord): number | undefined => {
     return record.idempotencyExpiresAt ?? record.expiresAt;
+};
+
+/** Rough deterministic byte estimate used for result quota accounting. */
+export const estimateTaskResultBytes = (value: any, seen?: WeakSet<object>, depth = 0): number => {
+    if (value === undefined) {
+        return 4;
+    }
+    if (value === null) {
+        return 4;
+    }
+    const type = typeof value;
+    if (type === 'string') {
+        if (typeof TextEncoder !== 'undefined') {
+            return new TextEncoder().encode(value).length;
+        }
+        return value.length * 2;
+    }
+    if (type === 'number') {
+        return 8;
+    }
+    if (type === 'boolean') {
+        return 5;
+    }
+    if (type === 'bigint') {
+        return value.toString().length + 2;
+    }
+    if (type !== 'object') {
+        return 8;
+    }
+    if (typeof ArrayBuffer !== 'undefined' && value instanceof ArrayBuffer) {
+        return value.byteLength;
+    }
+    if (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView(value)) {
+        return value.byteLength;
+    }
+    if (typeof Blob !== 'undefined' && value instanceof Blob) {
+        return value.size;
+    }
+    if (depth > 20) {
+        return 32;
+    }
+    const active = seen ?? new WeakSet<object>();
+    if (active.has(value)) {
+        return 8;
+    }
+    active.add(value);
+    try {
+        if (Array.isArray(value)) {
+            let total = 2;
+            for (const item of value) {
+                total += estimateTaskResultBytes(item, active, depth + 1) + 1;
+            }
+            return total;
+        }
+        if (value instanceof Map) {
+            let total = 2;
+            for (const [key, item] of value.entries()) {
+                total += estimateTaskResultBytes(key, active, depth + 1)
+                    + estimateTaskResultBytes(item, active, depth + 1) + 2;
+            }
+            return total;
+        }
+        if (value instanceof Set) {
+            let total = 2;
+            for (const item of value.values()) {
+                total += estimateTaskResultBytes(item, active, depth + 1) + 1;
+            }
+            return total;
+        }
+        let total = 2;
+        for (const key of Object.keys(value)) {
+            total += key.length + estimateTaskResultBytes(value[key], active, depth + 1) + 3;
+        }
+        return total;
+    } finally {
+        active.delete(value);
+    }
 };
 
 const hasScopedStoreMethods = (value: any): value is QrpcScopedTaskStore => {
@@ -444,6 +522,33 @@ export class InMemoryTaskStore implements QrpcTaskStore, QrpcScopedTaskStore {
         this.scopedIdempotency.delete(key);
     }
 
+    public stats(): { records: number; resultBytes: number } {
+        const now = this.clock();
+        let records = 0;
+        let resultBytes = 0;
+        for (const scopeTasks of this.scopedTasks.values()) {
+            for (const record of scopeTasks.values()) {
+                const resultDeadline = resultDeadlineOf(record);
+                const idemDeadline = idempotencyDeadlineOf(record);
+                const resultExpired = resultDeadline !== undefined && resultDeadline <= now;
+                const idempotencyExpired = idemDeadline !== undefined && idemDeadline <= now;
+                // Fully expired tombstones are retained for consistent TASK_EXPIRED
+                // reads but do not consume live capacity quota.
+                if (!(resultExpired && idempotencyExpired)) {
+                    records++;
+                }
+                if (!resultExpired) {
+                    if (record.result !== undefined) {
+                        resultBytes += estimateTaskResultBytes(record.result);
+                    } else if (record.error !== undefined) {
+                        resultBytes += estimateTaskResultBytes(record.error);
+                    }
+                }
+            }
+        }
+        return { records, resultBytes };
+    }
+
     public purgeExpired(now: number = this.clock()): void {
         for (const record of this.tasks.values()) {
             const resultDeadline = resultDeadlineOf(record);
@@ -502,6 +607,14 @@ export interface QrpcTaskRegistryOptions {
     pollIntervalMs?: number;
     /** Injectable clock for TTL/expiry behavior. Defaults to Date.now. */
     clock?: () => number;
+    /** Maximum stored task records. 0 disables the limit. */
+    maxTaskRecords?: number;
+    /** Maximum total stored result/error bytes. 0 disables the limit. */
+    maxTotalResultBytes?: number;
+    /** Maximum single result/error body size. 0 disables the limit. */
+    maxSingleResultBytes?: number;
+    /** Maximum concurrent task waiters. 0 disables the limit. */
+    maxWaiters?: number;
 }
 
 interface TaskPolicyRuntime {
@@ -754,6 +867,13 @@ export class QrpcTaskRegistry {
     private readonly defaultWaitTimeoutMs: number;
     private readonly pollIntervalMs: number;
     private readonly clock: () => number;
+    private readonly maxTaskRecords: number;
+    private readonly maxTotalResultBytes: number;
+    private readonly maxSingleResultBytes: number;
+    private readonly maxWaiters: number;
+    private pendingTaskCreates = 0;
+    private pendingResultBytes = 0;
+    private activeWaiters = 0;
     private readonly inflight = new Map<string, {
         controller: AbortController;
         cancelRequested?: boolean;
@@ -790,6 +910,28 @@ export class QrpcTaskRegistry {
         this.idempotencyRetentionMs = idempotencyRetentionMs;
         this.defaultWaitTimeoutMs = options.defaultWaitTimeoutMs ?? 30000;
         this.pollIntervalMs = options.pollIntervalMs ?? 25;
+        this.maxTaskRecords = options.maxTaskRecords ?? 10000;
+        this.maxTotalResultBytes = options.maxTotalResultBytes ?? 50 * 1024 * 1024;
+        this.maxSingleResultBytes = options.maxSingleResultBytes ?? 5 * 1024 * 1024;
+        this.maxWaiters = options.maxWaiters ?? 1024;
+        for (const [name, value] of [
+            ['maxTaskRecords', this.maxTaskRecords],
+            ['maxTotalResultBytes', this.maxTotalResultBytes],
+            ['maxSingleResultBytes', this.maxSingleResultBytes],
+            ['maxWaiters', this.maxWaiters],
+        ] as Array<[string, number]>) {
+            if (!Number.isFinite(value) || value < 0) {
+                throw new Error(`${name} must be a non-negative finite number.`);
+            }
+        }
+    }
+
+    private quotaError(message: string): QrpcError {
+        return new QrpcError({
+            code: QrpcErrorCode.OVERLOADED,
+            message,
+            origin: 'remote',
+        });
     }
 
     private now(): number {
@@ -938,6 +1080,16 @@ export class QrpcTaskRegistry {
             if (entry.managedCancel || entry.timeoutRequested) {
                 const finalStatus = classifyExecutorResponse(response);
                 if (finalStatus === 'succeeded') {
+                    const bytes = estimateTaskResultBytes(response.remoteReturned);
+                    if (this.maxSingleResultBytes > 0 && bytes > this.maxSingleResultBytes) {
+                        const error: QrpcErrorInfo = {
+                            code: QrpcErrorCode.OVERLOADED,
+                            message: 'Task result exceeds single-result size limit.',
+                            origin: 'remote',
+                        };
+                        await this.finish(record.taskId, 'failed', { error });
+                        return { isErr: true, error };
+                    }
                     await this.finish(record.taskId, 'succeeded', { result: response.remoteReturned });
                 } else if (finalStatus === 'cancelled') {
                     await this.finish(record.taskId, 'cancelled', { error: response.error ?? cancelledError() });
@@ -958,6 +1110,16 @@ export class QrpcTaskRegistry {
             if (response.isErr) {
                 await this.finish(record.taskId, 'failed', { error: response.error });
             } else {
+                const bytes = estimateTaskResultBytes(response.remoteReturned);
+                if (this.maxSingleResultBytes > 0 && bytes > this.maxSingleResultBytes) {
+                    const error: QrpcErrorInfo = {
+                        code: QrpcErrorCode.OVERLOADED,
+                        message: 'Task result exceeds single-result size limit.',
+                        origin: 'remote',
+                    };
+                    await this.finish(record.taskId, 'failed', { error });
+                    return { isErr: true, error };
+                }
                 await this.finish(record.taskId, 'succeeded', { result: response.remoteReturned });
             }
             return response;
@@ -1109,10 +1271,21 @@ export class QrpcTaskRegistry {
         };
 
         await authorizeTaskForCall(call, runtime, 'create', taskRefFromRecord(record, scope));
-        let begun = await scoped.begin(scope, record, digest);
-        if (begun.status !== 'created' && begun.record && idempotencyKey !== undefined && this.isIdempotencyExpired(begun.record)) {
-            await scoped.releaseIdempotency(scope, callService, callMethod, idempotencyKey);
+        const taskStats = scoped.stats?.();
+        if (this.maxTaskRecords > 0
+            && ((taskStats?.records ?? 0) + this.pendingTaskCreates) >= this.maxTaskRecords) {
+            throw this.quotaError('Task capacity exceeded.');
+        }
+        this.pendingTaskCreates++;
+        let begun: QrpcScopedTaskBeginResult;
+        try {
             begun = await scoped.begin(scope, record, digest);
+            if (begun.status !== 'created' && begun.record && idempotencyKey !== undefined && this.isIdempotencyExpired(begun.record)) {
+                await scoped.releaseIdempotency(scope, callService, callMethod, idempotencyKey);
+                begun = await scoped.begin(scope, record, digest);
+            }
+        } finally {
+            this.pendingTaskCreates--;
         }
         if (begun.status !== 'created') {
             const existing = begun.record;
@@ -1187,7 +1360,28 @@ export class QrpcTaskRegistry {
             const response = await executor();
             const finalStatus = classifyExecutorResponse(response);
             if (finalStatus === 'succeeded') {
-                await this.finalizeScoped(scope, created.taskId, 'succeeded', { result: response.remoteReturned });
+                const resultBytes = estimateTaskResultBytes(response.remoteReturned);
+                const resultStats = scoped.stats?.();
+                const withinSingle = this.maxSingleResultBytes === 0 || resultBytes <= this.maxSingleResultBytes;
+                const withinTotal = this.maxTotalResultBytes === 0
+                    || ((resultStats?.resultBytes ?? 0) + this.pendingResultBytes + resultBytes) <= this.maxTotalResultBytes;
+                if (!withinSingle || !withinTotal) {
+                    const error: QrpcErrorInfo = {
+                        code: QrpcErrorCode.OVERLOADED,
+                        message: !withinSingle
+                            ? 'Task result exceeds single-result size limit.'
+                            : 'Task result exceeds total-result size limit.',
+                        origin: 'remote',
+                    };
+                    await this.finalizeScoped(scope, created.taskId, 'failed', { error });
+                    return { isErr: true, error };
+                }
+                this.pendingResultBytes += resultBytes;
+                try {
+                    await this.finalizeScoped(scope, created.taskId, 'succeeded', { result: response.remoteReturned });
+                } finally {
+                    this.pendingResultBytes -= resultBytes;
+                }
             } else if (finalStatus === 'cancelled') {
                 await this.finalizeScoped(scope, created.taskId, 'cancelled', { error: response.error ?? cancelledError() });
             } else if (finalStatus === 'unknown') {
@@ -1694,30 +1888,38 @@ export class QrpcTaskRegistry {
     }
 
     public async wait(taskId: string, timeoutMs?: number, owner?: string): Promise<QrpcTaskRecord> {
-        const waitMs = timeoutMs ?? this.defaultWaitTimeoutMs;
-        const deadline = this.now() + waitMs;
+        if (this.maxWaiters > 0 && this.activeWaiters >= this.maxWaiters) {
+            throw this.quotaError('Too many task waiters.');
+        }
+        this.activeWaiters++;
+        try {
+            const waitMs = timeoutMs ?? this.defaultWaitTimeoutMs;
+            const deadline = this.now() + waitMs;
 
-        while (true) {
-            const record = await this.store.get(taskId);
-            if (!record) {
-                throw taskNotFound(taskId);
+            while (true) {
+                const record = await this.store.get(taskId);
+                if (!record) {
+                    throw taskNotFound(taskId);
+                }
+                this.checkOwner(record, owner);
+                const deadlineAt = resultDeadlineOf(record);
+                if (deadlineAt !== undefined && deadlineAt <= this.now()) {
+                    return { ...record, status: 'expired' };
+                }
+                if (isTerminal(record.status)) {
+                    return record;
+                }
+                if (this.now() >= deadline) {
+                    throw new QrpcError({
+                        code: QrpcErrorCode.TIMEOUT,
+                        message: `Task '${taskId}' wait timeout after ${waitMs}ms.`,
+                        origin: 'remote',
+                    });
+                }
+                await delay(this.pollIntervalMs);
             }
-            this.checkOwner(record, owner);
-            const deadlineAt = resultDeadlineOf(record);
-            if (deadlineAt !== undefined && deadlineAt <= this.now()) {
-                return { ...record, status: 'expired' };
-            }
-            if (isTerminal(record.status)) {
-                return record;
-            }
-            if (this.now() >= deadline) {
-                throw new QrpcError({
-                    code: QrpcErrorCode.TIMEOUT,
-                    message: `Task '${taskId}' wait timeout after ${waitMs}ms.`,
-                    origin: 'remote',
-                });
-            }
-            await delay(this.pollIntervalMs);
+        } finally {
+            this.activeWaiters--;
         }
     }
 
@@ -1735,35 +1937,43 @@ export class QrpcTaskRegistry {
                 origin: 'remote',
             });
         }
-        const waitMs = timeoutMs ?? this.defaultWaitTimeoutMs;
-        const deadline = this.now() + waitMs;
+        if (this.maxWaiters > 0 && this.activeWaiters >= this.maxWaiters) {
+            throw this.quotaError('Too many task waiters.');
+        }
+        this.activeWaiters++;
+        try {
+            const waitMs = timeoutMs ?? this.defaultWaitTimeoutMs;
+            const deadline = this.now() + waitMs;
 
-        while (true) {
-            if (signal?.aborted) {
-                throw new QrpcError({
-                    code: QrpcErrorCode.CANCELLED,
-                    message: 'Wait cancelled.',
-                    origin: 'remote',
-                });
+            while (true) {
+                if (signal?.aborted) {
+                    throw new QrpcError({
+                        code: QrpcErrorCode.CANCELLED,
+                        message: 'Wait cancelled.',
+                        origin: 'remote',
+                    });
+                }
+                const record = await scoped.get(scope, taskId);
+                if (!record) {
+                    throw taskNotFound(taskId);
+                }
+                if (this.isTaskExpired(record)) {
+                    return { ...record, status: 'expired' };
+                }
+                if (isTerminal(record.status)) {
+                    return record;
+                }
+                if (this.now() >= deadline) {
+                    throw new QrpcError({
+                        code: QrpcErrorCode.TIMEOUT,
+                        message: `Task '${taskId}' wait timeout after ${waitMs}ms.`,
+                        origin: 'remote',
+                    });
+                }
+                await delay(this.pollIntervalMs);
             }
-            const record = await scoped.get(scope, taskId);
-            if (!record) {
-                throw taskNotFound(taskId);
-            }
-            if (this.isTaskExpired(record)) {
-                return { ...record, status: 'expired' };
-            }
-            if (isTerminal(record.status)) {
-                return record;
-            }
-            if (this.now() >= deadline) {
-                throw new QrpcError({
-                    code: QrpcErrorCode.TIMEOUT,
-                    message: `Task '${taskId}' wait timeout after ${waitMs}ms.`,
-                    origin: 'remote',
-                });
-            }
-            await delay(this.pollIntervalMs);
+        } finally {
+            this.activeWaiters--;
         }
     }
 

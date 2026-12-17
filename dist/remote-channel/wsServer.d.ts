@@ -30,8 +30,26 @@ export interface QrpcWsServerOptions extends QrpcPolicyOptions<any, any> {
     pushTimeout?: number;
     /** Maximum pending server push calls per connection. Default 1024. */
     maxPendingPushes?: number;
-    /** Maximum concurrent client calls per connection. Default 32. */
+    /** Maximum concurrent active calls/notifies per connection. Default 32. */
     maxConcurrentCalls?: number;
+    /** Maximum concurrent active operations across the server process. Default 1024. */
+    maxProcessConcurrentCalls?: number;
+    /** Maximum queued calls per connection. Default 64. */
+    maxQueuedCalls?: number;
+    /** Maximum queued call bytes per connection. Default 4 MiB. */
+    maxQueuedBytes?: number;
+    /** Maximum queued calls across the process. Default 512. */
+    maxProcessQueuedCalls?: number;
+    /** Maximum queued call bytes across the process. Default 16 MiB. */
+    maxProcessQueuedBytes?: number;
+    /** Maximum active streams per connection. Default 16. */
+    maxStreamsPerConnection?: number;
+    /** Maximum active streams across the process. Default 256. */
+    maxProcessStreams?: number;
+    /** Maximum buffered bytes per stream. Default 1 MiB. */
+    maxStreamBufferedBytes?: number;
+    /** Stream idle timeout in ms; 0 disables. Default 30000. */
+    streamIdleTimeoutMs?: number;
     /** Server-initiated heartbeat interval in ms (0 = disabled). Default 0. */
     heartbeatInterval?: number;
     /** Enable task/idempotency semantics for calls. */
@@ -61,6 +79,8 @@ export interface QrpcConnection {
     readonly socket: WebSocket;
     readonly context: any;
     readonly inflight: Map<string, QrpcInflightCall>;
+    readonly pendingCount: number;
+    readonly streamCount: number;
     readonly alive: boolean;
     call(method: string, args?: any[], additionID?: string): Promise<rpcResponse>;
     /** Fire-and-forget notification to the client (no result). */
@@ -84,6 +104,20 @@ export declare class QrpcWsServer<T> {
     private readonly pushTimeout;
     private readonly maxPendingPushes;
     private readonly maxConcurrentCalls;
+    private readonly maxProcessConcurrentCalls;
+    private readonly maxQueuedCalls;
+    private readonly maxQueuedBytes;
+    private readonly maxProcessQueuedCalls;
+    private readonly maxProcessQueuedBytes;
+    private readonly maxStreamsPerConnection;
+    private readonly maxProcessStreams;
+    private readonly maxStreamBufferedBytes;
+    private readonly streamIdleTimeoutMs;
+    private readonly callQueue;
+    private queuedCallBytes;
+    private readonly queuedByConnection;
+    private activeOperations;
+    private activeStreams;
     private readonly heartbeatInterval;
     private readonly taskRegistry?;
     private readonly metrics?;
@@ -92,6 +126,8 @@ export declare class QrpcWsServer<T> {
     private readonly policyMode?;
     private readonly policyTimeoutMs?;
     private readonly afterCallTimeoutMs?;
+    private readonly maxAuditQueue?;
+    private readonly logger?;
     constructor(qrpcServer: QrpcDispatcher, options?: QrpcWsServerOptions);
     private verifyHandshake;
     private isOriginAllowed;
@@ -116,7 +152,14 @@ export declare class QrpcWsServer<T> {
     private onConnection;
     private startServerHeartbeat;
     private handleMessage;
+    private canStartOperation;
+    private emitOverloaded;
+    private removeQueuedCall;
+    private removeQueuedForConnection;
+    private dequeueQueuedCall;
+    private drainCallQueue;
     private handleCall;
+    private startCall;
     private handleNotify;
     private handleCancel;
 }

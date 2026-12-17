@@ -1,5 +1,6 @@
 import type { QrpcCallContext, QrpcCallKind, QrpcDispatcher, rpcRequest } from './interfaces';
 import type { QrpcTaskRecord } from './tasks';
+import type { QrpcLogger } from './utils/redaction';
 export type Awaitable<T> = T | Promise<T>;
 export type TaskAction = 'create' | 'get' | 'getByKey' | 'wait' | 'readResult' | 'cancel' | 'replay';
 export type Call<T> = Readonly<QrpcCallContext> & {
@@ -39,6 +40,10 @@ export interface QrpcPolicyOptions<T = any, TransportInput = any> {
     policyTimeoutMs?: number;
     /** Timeout for afterCall in ms. Default 1000; 0 disables. */
     afterCallTimeoutMs?: number;
+    /** Maximum queued audit/afterCall hooks. Default 256; 0 disables the bound. */
+    maxAuditQueue?: number;
+    /** Optional structured logger; events are sanitized before emission. */
+    logger?: QrpcLogger;
 }
 export interface QrpcHttpPolicyInput {
     readonly transport: 'http';
@@ -65,9 +70,24 @@ export interface QrpcPolicyValidationResult {
     readonly enabled: boolean;
     readonly timeoutMs: number;
     readonly afterCallTimeoutMs: number;
+    readonly maxAuditQueue: number;
 }
 export declare const DEFAULT_POLICY_TIMEOUT_MS = 10000;
 export declare const DEFAULT_AFTER_CALL_TIMEOUT_MS = 1000;
+export declare const DEFAULT_MAX_AUDIT_QUEUE = 256;
+export interface QrpcAuditQueueStats {
+    readonly active: number;
+    readonly queued: number;
+    readonly dropped: number;
+    readonly failures: number;
+    readonly completed: number;
+}
+/** Enqueue an observation hook into the policy's bounded audit queue. */
+export declare const enqueueAuditHook: (policy: object, maxAuditQueue: number, task: () => Promise<void>) => {
+    accepted: boolean;
+    promise: Promise<void>;
+};
+export declare const getPolicyAuditQueueStats: (policy: object) => QrpcAuditQueueStats | undefined;
 /**
  * Validate and normalize policy options. Protected deployments must configure
  * both a ServerPolicy and a TaskPolicy; configuring only one fails fast.

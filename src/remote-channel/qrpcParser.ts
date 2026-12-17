@@ -173,6 +173,8 @@ const runMethods = async (
         policyMode: dispatchOptions?.policyMode,
         policyTimeoutMs: dispatchOptions?.policyTimeoutMs,
         afterCallTimeoutMs: dispatchOptions?.afterCallTimeoutMs,
+        maxAuditQueue: dispatchOptions?.maxAuditQueue,
+        logger: dispatchOptions?.logger,
         policyInput,
     });
     await respond(res, response);

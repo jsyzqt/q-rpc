@@ -36,7 +36,7 @@ var __importStar = (this && this.__importStar) || (function () {
     };
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.Server = exports.clientFactory = exports.createServerTransport = exports.createClientTransport = exports.WsFrame = exports.BinaryCodec = exports.validatePolicyOptions = exports.rpcErrorResponse = exports.dispatchRequest = exports.dispatchCall = exports.QrpcParser = exports.HttpServerTransport = exports.QrpcWsServer = exports.RemoteChannel = exports.WebSocketChannel = exports.FetchChannel = exports.ClientChannel = exports.QrpcServiceRegistry = void 0;
+exports.Server = exports.clientFactory = exports.createServerTransport = exports.createClientTransport = exports.WsFrame = exports.BinaryCodec = exports.TASK_DIGEST_VERSION = exports.taskDigestsEqual = exports.canonicalizeTaskArgs = exports.computeTaskDigest = exports.redactText = exports.sanitizeValue = exports.emitQrpcLog = exports.getPolicyAuditQueueStats = exports.validatePolicyOptions = exports.rpcErrorResponse = exports.dispatchRequest = exports.dispatchCall = exports.QrpcParser = exports.HttpServerTransport = exports.QrpcWsServer = exports.RemoteChannel = exports.WebSocketChannel = exports.FetchChannel = exports.ClientChannel = exports.QrpcServiceRegistry = void 0;
 __exportStar(require("./local"), exports);
 __exportStar(require("./remote"), exports);
 __exportStar(require("./interfaces"), exports);
@@ -63,6 +63,16 @@ Object.defineProperty(exports, "dispatchRequest", { enumerable: true, get: funct
 Object.defineProperty(exports, "rpcErrorResponse", { enumerable: true, get: function () { return dispatch_1.rpcErrorResponse; } });
 var policy_1 = require("./policy");
 Object.defineProperty(exports, "validatePolicyOptions", { enumerable: true, get: function () { return policy_1.validatePolicyOptions; } });
+Object.defineProperty(exports, "getPolicyAuditQueueStats", { enumerable: true, get: function () { return policy_1.getPolicyAuditQueueStats; } });
+var redaction_1 = require("./utils/redaction");
+Object.defineProperty(exports, "emitQrpcLog", { enumerable: true, get: function () { return redaction_1.emitQrpcLog; } });
+Object.defineProperty(exports, "sanitizeValue", { enumerable: true, get: function () { return redaction_1.sanitizeValue; } });
+Object.defineProperty(exports, "redactText", { enumerable: true, get: function () { return redaction_1.redactText; } });
+var taskDigest_1 = require("./utils/taskDigest");
+Object.defineProperty(exports, "computeTaskDigest", { enumerable: true, get: function () { return taskDigest_1.computeTaskDigest; } });
+Object.defineProperty(exports, "canonicalizeTaskArgs", { enumerable: true, get: function () { return taskDigest_1.canonicalizeTaskArgs; } });
+Object.defineProperty(exports, "taskDigestsEqual", { enumerable: true, get: function () { return taskDigest_1.taskDigestsEqual; } });
+Object.defineProperty(exports, "TASK_DIGEST_VERSION", { enumerable: true, get: function () { return taskDigest_1.TASK_DIGEST_VERSION; } });
 exports.BinaryCodec = __importStar(require("./utils/binaryCodec"));
 exports.WsFrame = __importStar(require("./utils/wsFrame"));
 var transport_1 = require("./transport");

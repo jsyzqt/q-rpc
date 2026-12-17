@@ -1,9 +1,83 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.runPolicyHook = exports.buildPolicyCall = exports.snapshotContext = exports.validatePolicyOptions = exports.DEFAULT_AFTER_CALL_TIMEOUT_MS = exports.DEFAULT_POLICY_TIMEOUT_MS = void 0;
+exports.runPolicyHook = exports.buildPolicyCall = exports.snapshotContext = exports.validatePolicyOptions = exports.getPolicyAuditQueueStats = exports.enqueueAuditHook = exports.DEFAULT_MAX_AUDIT_QUEUE = exports.DEFAULT_AFTER_CALL_TIMEOUT_MS = exports.DEFAULT_POLICY_TIMEOUT_MS = void 0;
 const errors_1 = require("./errors");
 exports.DEFAULT_POLICY_TIMEOUT_MS = 10000;
 exports.DEFAULT_AFTER_CALL_TIMEOUT_MS = 1000;
+exports.DEFAULT_MAX_AUDIT_QUEUE = 256;
+class BoundedAuditQueue {
+    constructor(maxQueue) {
+        this.maxQueue = maxQueue;
+        this.queue = [];
+        this.active = 0;
+        this.dropped = 0;
+        this.failures = 0;
+        this.completed = 0;
+    }
+    enqueue(task) {
+        if (this.maxQueue > 0 && this.queue.length >= this.maxQueue) {
+            this.dropped++;
+            return { accepted: false, promise: Promise.resolve() };
+        }
+        let resolve;
+        let reject;
+        const promise = new Promise((res, rej) => {
+            resolve = res;
+            reject = rej;
+        });
+        this.queue.push({ task, resolve, reject });
+        this.drain();
+        return { accepted: true, promise };
+    }
+    getStats() {
+        return {
+            active: this.active,
+            queued: this.queue.length,
+            dropped: this.dropped,
+            failures: this.failures,
+            completed: this.completed,
+        };
+    }
+    drain() {
+        if (this.active > 0) {
+            return;
+        }
+        const next = this.queue.shift();
+        if (!next) {
+            return;
+        }
+        this.active = 1;
+        Promise.resolve()
+            .then(() => next.task())
+            .then(() => {
+            this.completed++;
+            next.resolve();
+        }, error => {
+            this.failures++;
+            next.reject(error);
+        })
+            .finally(() => {
+            this.active = 0;
+            this.drain();
+        });
+    }
+}
+const auditQueues = new WeakMap();
+/** Enqueue an observation hook into the policy's bounded audit queue. */
+const enqueueAuditHook = (policy, maxAuditQueue, task) => {
+    let queue = auditQueues.get(policy);
+    if (!queue || queue.maxQueue !== maxAuditQueue) {
+        queue = new BoundedAuditQueue(maxAuditQueue);
+        auditQueues.set(policy, queue);
+    }
+    return queue.enqueue(task);
+};
+exports.enqueueAuditHook = enqueueAuditHook;
+const getPolicyAuditQueueStats = (policy) => {
+    var _a;
+    return (_a = auditQueues.get(policy)) === null || _a === void 0 ? void 0 : _a.getStats();
+};
+exports.getPolicyAuditQueueStats = getPolicyAuditQueueStats;
 const assertFunction = (value, name) => {
     if (typeof value !== 'function') {
         throw new Error(`${name} must be a function.`);
@@ -53,6 +127,9 @@ const validatePolicyOptions = (options, dispatcher) => {
         if (policy.mapLegacyUser !== undefined) {
             assertFunction(policy.mapLegacyUser, 'policy.mapLegacyUser');
         }
+        if (options.logger !== undefined) {
+            assertFunction(options.logger, 'logger');
+        }
         const taskPolicy = options.taskPolicy;
         assertFunction(taskPolicy.getTaskScope, 'taskPolicy.getTaskScope');
         assertFunction(taskPolicy.authorizeTask, 'taskPolicy.authorizeTask');
@@ -67,6 +144,7 @@ const validatePolicyOptions = (options, dispatcher) => {
         enabled: hasPolicy && hasTaskPolicy,
         timeoutMs: validateDuration(options.policyTimeoutMs, 'policyTimeoutMs', exports.DEFAULT_POLICY_TIMEOUT_MS),
         afterCallTimeoutMs: validateDuration(options.afterCallTimeoutMs, 'afterCallTimeoutMs', exports.DEFAULT_AFTER_CALL_TIMEOUT_MS),
+        maxAuditQueue: validateDuration(options.maxAuditQueue, 'maxAuditQueue', exports.DEFAULT_MAX_AUDIT_QUEUE),
     };
 };
 exports.validatePolicyOptions = validatePolicyOptions;

@@ -25,7 +25,7 @@ export type {
     QrpcScopedTaskStore,
 } from './tasks';
 export { QrpcMetricsRegistry } from './metrics';
-export type { QrpcMetricEvent, QrpcMetrics, QrpcMetricType, QrpcMetricsSnapshot } from './metrics';
+export type { QrpcMetricEvent, QrpcMetrics, QrpcMetricsRegistryOptions, QrpcMetricType, QrpcMetricsSnapshot } from './metrics';
 export type { QrpcSendOptions } from './interfaces';
 
 export type {

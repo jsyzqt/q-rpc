@@ -105,6 +105,10 @@ export interface QrpcScopedTaskStore {
     purgeExpired(now?: number): Promise<void> | void;
     reserve?(reservation: QrpcTaskReservation): Promise<void> | void;
     release?(reservation: QrpcTaskReservation): Promise<void> | void;
+    stats?(): {
+        records: number;
+        resultBytes: number;
+    };
 }
 /**
  * Storage abstraction for task records. Implementations may be in-memory or
@@ -134,6 +138,8 @@ export interface QrpcTaskIdGenerator {
 export declare class SequentialTaskIdGenerator implements QrpcTaskIdGenerator {
     next(): string;
 }
+/** Rough deterministic byte estimate used for result quota accounting. */
+export declare const estimateTaskResultBytes: (value: any, seen?: WeakSet<object>, depth?: number) => number;
 export declare class InMemoryTaskStore implements QrpcTaskStore, QrpcScopedTaskStore {
     private readonly clock;
     private readonly tasks;
@@ -153,6 +159,10 @@ export declare class InMemoryTaskStore implements QrpcTaskStore, QrpcScopedTaskS
     findByIdempotencyByKey(scope: string, idempotencyKey: string): QrpcTaskIdempotencyMatch[];
     deleteResult(scope: string, taskId: string): void;
     releaseIdempotency(scope: string, service: string, method: string, idempotencyKey: string): void;
+    stats(): {
+        records: number;
+        resultBytes: number;
+    };
     purgeExpired(now?: number): void;
 }
 export interface QrpcTaskRegistryOptions {
@@ -174,6 +184,14 @@ export interface QrpcTaskRegistryOptions {
     pollIntervalMs?: number;
     /** Injectable clock for TTL/expiry behavior. Defaults to Date.now. */
     clock?: () => number;
+    /** Maximum stored task records. 0 disables the limit. */
+    maxTaskRecords?: number;
+    /** Maximum total stored result/error bytes. 0 disables the limit. */
+    maxTotalResultBytes?: number;
+    /** Maximum single result/error body size. 0 disables the limit. */
+    maxSingleResultBytes?: number;
+    /** Maximum concurrent task waiters. 0 disables the limit. */
+    maxWaiters?: number;
 }
 /**
  * At-least-once task execution with idempotent replay. Wrap every dispatched
@@ -189,8 +207,16 @@ export declare class QrpcTaskRegistry {
     private readonly defaultWaitTimeoutMs;
     private readonly pollIntervalMs;
     private readonly clock;
+    private readonly maxTaskRecords;
+    private readonly maxTotalResultBytes;
+    private readonly maxSingleResultBytes;
+    private readonly maxWaiters;
+    private pendingTaskCreates;
+    private pendingResultBytes;
+    private activeWaiters;
     private readonly inflight;
     constructor(options?: QrpcTaskRegistryOptions);
+    private quotaError;
     private now;
     private retentionPatch;
     get taskStore(): QrpcTaskStore;
