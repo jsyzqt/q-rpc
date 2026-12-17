@@ -2,8 +2,8 @@ export { Qrpclient, QrpcClientFactory, QrpcClientFactory as clientFactory } from
 export type { Remote } from './local';
 export { QrpcError, QrpcErrorCode } from './errors';
 export type { QrpcErrorInfo, QrpcErrorOptions, QrpcErrorOrigin } from './errors';
-export { QrpcTaskRegistry, QrpcTaskService, InMemoryTaskStore, SequentialTaskIdGenerator, QRPC_TASK_SERVICE } from './tasks';
-export type { QrpcTaskBeginResult, QrpcTaskDigest, QrpcTaskIdGenerator, QrpcTaskIdempotencyMatch, QrpcTaskRecord, QrpcTaskRegistryOptions, QrpcTaskReservation, QrpcTaskStatus, QrpcTaskStore, QrpcTaskUpdateCondition, QrpcTaskView, QrpcScopedTaskBeginResult, QrpcScopedTaskBeginStatus, QrpcScopedTaskStore, } from './tasks';
+export { QrpcTaskRegistry, QrpcTaskService, InMemoryTaskStore, SequentialTaskIdGenerator, QRPC_TASK_SERVICE, QrpcTaskUnknownError } from './tasks';
+export type { QrpcTaskBeginResult, QrpcTaskCancelResult, QrpcTaskDigest, QrpcTaskIdGenerator, QrpcTaskIdempotencyMatch, QrpcTaskRecord, QrpcTaskRegistryOptions, QrpcTaskReservation, QrpcTaskStatus, QrpcTaskStore, QrpcTaskUnknownResolution, QrpcTaskUpdateCondition, QrpcTaskView, QrpcScopedTaskBeginResult, QrpcScopedTaskBeginStatus, QrpcScopedTaskStore, } from './tasks';
 export { QrpcMetricsRegistry } from './metrics';
 export type { QrpcMetricEvent, QrpcMetrics, QrpcMetricType, QrpcMetricsSnapshot } from './metrics';
 export type { QrpcSendOptions } from './interfaces';
