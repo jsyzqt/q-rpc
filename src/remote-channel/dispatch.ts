@@ -8,8 +8,8 @@ import {
     rpcResponse,
 } from '../interfaces';
 import { QrpcError, QrpcErrorCode, QrpcErrorInfo } from '../errors';
-import { isCallReplayed, markCallContext } from '../context';
-import { QrpcTaskRegistry } from '../tasks';
+import { isCallReplayed, markCallContext, setCallPolicyRuntime } from '../context';
+import { QRPC_TASK_SERVICE, QrpcTaskRegistry } from '../tasks';
 import { QrpcMetricName, QrpcMetricEvent, QrpcMetrics } from '../metrics';
 import { serializationError } from '../utils/serializationError';
 import {
@@ -193,6 +193,18 @@ export const dispatchCall = async (
             };
         }
 
+        // Task management calls may not themselves create nested tasks.
+        const taskRequested = options.idempotencyKey !== undefined
+            || options.taskId !== undefined
+            || options.meta?.task === true;
+        const isTaskServiceRoute = !!route?.found && route.service === QRPC_TASK_SERVICE;
+        if (!response && isTaskServiceRoute && taskRequested) {
+            response = safeError(
+                QrpcErrorCode.INVALID_REQUEST,
+                'Task management calls cannot create nested tasks.',
+            );
+        }
+
         // 3. Build trusted per-request context from the server-side policy.
         if (!response && policyEnabled) {
             const policy = options.policy!;
@@ -229,6 +241,10 @@ export const dispatchCall = async (
                     // In protected mode never fall back to client-supplied user fields.
                     call.user = undefined;
                 }
+                setCallPolicyRuntime(call, {
+                    taskPolicy: options.taskPolicy,
+                    timeoutMs: policyTimeoutMs,
+                });
                 beforeCallView = buildPolicyCall(call, contextSnapshot, kind, args);
             } catch (e) {
                 response = policyErrorResponse(e, 'resolveContext');
@@ -265,10 +281,9 @@ export const dispatchCall = async (
             };
 
             const useTask = kind === 'call'
+                && !isTaskServiceRoute
                 && !!options.taskRegistry
-                && (options.idempotencyKey !== undefined
-                    || options.taskId !== undefined
-                    || options.meta?.task === true);
+                && taskRequested;
 
             try {
                 response = useTask
