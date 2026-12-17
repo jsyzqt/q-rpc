@@ -1,4 +1,4 @@
-import { QrpcCallContext, QrpcDispatcher, rpcResponse, rpcRequest } from './interfaces';
+import { QrpcCallContext, QrpcDispatcher, QrpcResolvedRoute, rpcResponse, rpcRequest } from './interfaces';
 export interface QRPCServerOptions {
     /**
      * When provided, requests whose `mjRPCClient` is not in this list are
@@ -32,7 +32,15 @@ export declare class qRPCServer<T> implements QrpcDispatcher {
     private collectMethods;
     private installContextAccessor;
     regSev(): T;
+    /** Resolve the canonical route and method allowlist without executing it. */
+    resolveRoute(reqData: rpcRequest): QrpcResolvedRoute;
+    validatePolicySupport(): void;
     checkRequestType(reqData: rpcRequest): boolean;
+    /**
+     * Low-level method execution entry. In protected deployments transports must
+     * use dispatchCall/dispatchRequest so validation, route resolution and
+     * policy hooks run before this method; direct calls bypass ServerPolicy.
+     */
     parseMethod(reqData: rpcRequest, ...args: any): Promise<rpcResponse>;
 }
 //# sourceMappingURL=remote.d.ts.map

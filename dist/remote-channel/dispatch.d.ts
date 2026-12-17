@@ -1,9 +1,10 @@
-import { QrpcAbortSignalLike, QrpcDispatcher, rpcRequest, rpcResponse } from '../interfaces';
+import { QrpcAbortSignalLike, QrpcCallKind, QrpcDispatcher, rpcRequest, rpcResponse } from '../interfaces';
 import { QrpcTaskRegistry } from '../tasks';
 import { QrpcMetrics } from '../metrics';
+import { QrpcPolicyOptions } from '../policy';
 /** Build an error response shared by all server transports. */
 export declare const rpcErrorResponse: (e: any, errMsg?: string) => rpcResponse;
-export interface QrpcDispatchOptions {
+export interface QrpcDispatchOptions extends QrpcPolicyOptions<any, any> {
     transport?: string;
     /** Positional context passed to the business method (req/res, connection, ...). */
     extra?: any[];
@@ -15,9 +16,12 @@ export interface QrpcDispatchOptions {
     user?: any;
     taskRegistry?: QrpcTaskRegistry;
     metrics?: QrpcMetrics;
+    kind?: QrpcCallKind;
+    /** Adapter-constructed input passed to policy.resolveContext(). */
+    policyInput?: unknown;
 }
 /**
- * Task/metrics aware dispatch entry shared by all server transports.
+ * Task/metrics/policy aware dispatch entry shared by all server transports.
  */
 export declare const dispatchCall: (qrpcServer: QrpcDispatcher, request: rpcRequest, options?: QrpcDispatchOptions) => Promise<rpcResponse>;
 /** Backwards-compatible positional wrapper around {@link dispatchCall}. */

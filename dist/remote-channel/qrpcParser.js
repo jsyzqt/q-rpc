@@ -12,6 +12,7 @@ const binaryCodec_1 = require("../utils/binaryCodec");
 const errors_1 = require("../errors");
 const serializationError_1 = require("../utils/serializationError");
 const dispatch_1 = require("./dispatch");
+const policy_1 = require("../policy");
 const DEFAULT_MULTER_LIMITS = {
     fileSize: 50 * 1024 * 1024, // 50 MiB per file
     files: 100,
@@ -100,6 +101,12 @@ const runMethods = async (qrpcServer, req, res, rpcReq, dispatchOptions) => {
             meta = undefined;
         }
     }
+    const policyInput = {
+        transport: 'http',
+        req,
+        res,
+        request: rpcReq,
+    };
     const response = await (0, dispatch_1.dispatchCall)(qrpcServer, rpcReq, {
         transport: 'http',
         extra: [req, res],
@@ -109,6 +116,12 @@ const runMethods = async (qrpcServer, req, res, rpcReq, dispatchOptions) => {
         meta,
         taskRegistry: dispatchOptions === null || dispatchOptions === void 0 ? void 0 : dispatchOptions.taskRegistry,
         metrics: dispatchOptions === null || dispatchOptions === void 0 ? void 0 : dispatchOptions.metrics,
+        policy: dispatchOptions === null || dispatchOptions === void 0 ? void 0 : dispatchOptions.policy,
+        taskPolicy: dispatchOptions === null || dispatchOptions === void 0 ? void 0 : dispatchOptions.taskPolicy,
+        policyMode: dispatchOptions === null || dispatchOptions === void 0 ? void 0 : dispatchOptions.policyMode,
+        policyTimeoutMs: dispatchOptions === null || dispatchOptions === void 0 ? void 0 : dispatchOptions.policyTimeoutMs,
+        afterCallTimeoutMs: dispatchOptions === null || dispatchOptions === void 0 ? void 0 : dispatchOptions.afterCallTimeoutMs,
+        policyInput,
     });
     await respond(res, response);
 };
@@ -139,6 +152,7 @@ class QrpcParser {
      * `multipart/form-data` requests, and returns binary responses as multipart.
      */
     static rpc(qrpcServer, bodyParserOptions, multerOptions, dispatchOptions) {
+        (0, policy_1.validatePolicyOptions)(dispatchOptions !== null && dispatchOptions !== void 0 ? dispatchOptions : {}, qrpcServer);
         return [
             createMultipartParser(multerOptions).any(),
             body_parser_1.default.json(createBodyParserOptions(bodyParserOptions)),
@@ -161,6 +175,7 @@ class QrpcParser {
         ];
     }
     static rpcJson(qrpcServer, bodyParserOptions, dispatchOptions) {
+        (0, policy_1.validatePolicyOptions)(dispatchOptions !== null && dispatchOptions !== void 0 ? dispatchOptions : {}, qrpcServer);
         return [
             body_parser_1.default.json(createBodyParserOptions(bodyParserOptions)),
             (0, express_async_handler_1.default)(async (req, res, next) => {
@@ -182,6 +197,7 @@ class QrpcParser {
         ];
     }
     static rpcMultipart(qrpcServer, multerOptions, dispatchOptions) {
+        (0, policy_1.validatePolicyOptions)(dispatchOptions !== null && dispatchOptions !== void 0 ? dispatchOptions : {}, qrpcServer);
         return [
             createMultipartParser(multerOptions).any(),
             (0, express_async_handler_1.default)(async (req, res, next) => {

@@ -4,13 +4,14 @@ import { QrpcDispatcher, rpcResponse } from '../interfaces';
 import { QrpcErrorInfo } from '../errors';
 import type { QrpcTaskRegistry } from '../tasks';
 import { QrpcMetrics } from '../metrics';
+import { QrpcPolicyOptions } from '../policy';
 import { QrpcCallMeta } from '../wsProtocol';
 export interface QrpcWsVerifyInfo {
     origin: string | undefined;
     secure: boolean;
     req: IncomingMessage;
 }
-export interface QrpcWsServerOptions {
+export interface QrpcWsServerOptions extends QrpcPolicyOptions<any, any> {
     /** Attach the internal WebSocketServer to an existing HTTP(S) server. */
     server?: HttpServer;
     /** Reuse an existing WebSocketServer instead of creating one. */
@@ -80,6 +81,11 @@ export declare class QrpcWsServer<T> {
     private readonly heartbeatInterval;
     private readonly taskRegistry?;
     private readonly metrics?;
+    private readonly policy?;
+    private readonly taskPolicy?;
+    private readonly policyMode?;
+    private readonly policyTimeoutMs?;
+    private readonly afterCallTimeoutMs?;
     constructor(qrpcServer: QrpcDispatcher, options?: QrpcWsServerOptions);
     private verifyHandshake;
     private isOriginAllowed;

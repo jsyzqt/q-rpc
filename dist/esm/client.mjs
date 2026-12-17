@@ -7,8 +7,16 @@ var __require = /* @__PURE__ */ ((x) => typeof require !== "undefined" ? require
 
 // src/context.ts
 var CALL_CONTEXT_MARKER = /* @__PURE__ */ Symbol("qrpc.callContext");
+var CALL_REPLAYED_MARKER = /* @__PURE__ */ Symbol("qrpc.callReplayed");
 var isQrpcCallContext = (value) => {
   return !!value && typeof value === "object" && value[CALL_CONTEXT_MARKER] === true;
+};
+var markCallReplayed = (context) => {
+  Object.defineProperty(context, CALL_REPLAYED_MARKER, {
+    value: true,
+    enumerable: false,
+    configurable: true
+  });
 };
 
 // src/errors.ts
@@ -220,6 +228,19 @@ var qRPCServer = class {
   regSev() {
     return this.registerService;
   }
+  /** Resolve the canonical route and method allowlist without executing it. */
+  resolveRoute(reqData) {
+    const method = reqData.method;
+    const callable = this.serviceMethods.some((name) => name === method);
+    return {
+      service: reqData.additionID,
+      method,
+      found: true,
+      callable
+    };
+  }
+  validatePolicySupport() {
+  }
   checkRequestType(reqData) {
     if (this.supportedClientVersions && reqData && !this.supportedClientVersions.includes(reqData.mjRPCClient)) {
       throw new QrpcError({
@@ -297,6 +318,11 @@ var qRPCServer = class {
   //     }
   //     return true;
   // }
+  /**
+   * Low-level method execution entry. In protected deployments transports must
+   * use dispatchCall/dispatchRequest so validation, route resolution and
+   * policy hooks run before this method; direct calls bypass ServerPolicy.
+   */
   async parseMethod(reqData, ...args) {
     for (let methodName of this.serviceMethods) {
       if (methodName === reqData.method) {
@@ -357,7 +383,8 @@ var SequentialTaskIdGenerator = class {
   }
 };
 var InMemoryTaskStore = class {
-  constructor() {
+  constructor(clock = () => Date.now()) {
+    this.clock = clock;
     this.tasks = /* @__PURE__ */ new Map();
     this.idempotency = /* @__PURE__ */ new Map();
   }
@@ -385,7 +412,7 @@ var InMemoryTaskStore = class {
     if (!record) {
       return;
     }
-    Object.assign(record, patch, { updatedAt: Date.now() });
+    Object.assign(record, patch, { updatedAt: this.clock() });
   }
   delete(taskId) {
     const record = this.tasks.get(taskId);
@@ -398,7 +425,7 @@ var InMemoryTaskStore = class {
     const taskId = this.idempotency.get(key);
     return taskId ? this.tasks.get(taskId) : void 0;
   }
-  purgeExpired(now = Date.now()) {
+  purgeExpired(now = this.clock()) {
     for (const [taskId, record] of this.tasks) {
       if (record.expiresAt !== void 0 && record.expiresAt <= now) {
         this.tasks.delete(taskId);
@@ -418,19 +445,23 @@ var delay = (ms) => new Promise((resolve) => {
 var QrpcTaskRegistry = class {
   constructor(options = {}) {
     this.inflight = /* @__PURE__ */ new Map();
-    this.store = options.store ?? new InMemoryTaskStore();
+    this.clock = options.clock ?? (() => Date.now());
+    this.store = options.store ?? new InMemoryTaskStore(this.clock);
     this.idGenerator = options.idGenerator ?? new SequentialTaskIdGenerator();
     this.taskTtlMs = options.taskTtlMs ?? 5 * 60 * 1e3;
     this.defaultWaitTimeoutMs = options.defaultWaitTimeoutMs ?? 3e4;
     this.pollIntervalMs = options.pollIntervalMs ?? 25;
   }
+  now() {
+    return this.clock();
+  }
   get taskStore() {
     return this.store;
   }
   async execute(request, call, executor) {
-    const now = Date.now();
+    const now = this.now();
     const idempotencyKey = call.idempotencyKey;
-    const owner = call.user?.id ?? call.meta?.owner;
+    const owner = call.user?.id;
     let existing;
     if (idempotencyKey && this.store.findByIdempotencyKey) {
       existing = await this.store.findByIdempotencyKey(idempotencyKey);
@@ -439,6 +470,7 @@ var QrpcTaskRegistry = class {
     }
     if (existing) {
       call.taskId = existing.taskId;
+      markCallReplayed(call);
       return this.replayOrWait(existing, call);
     }
     const taskId = call.taskId ?? await this.idGenerator.next({
@@ -461,6 +493,7 @@ var QrpcTaskRegistry = class {
     const begun = await this.store.begin(record);
     if (!begun.created) {
       call.taskId = begun.record.taskId;
+      markCallReplayed(call);
       return this.replayOrWait(begun.record, call);
     }
     call.taskId = record.taskId;
@@ -537,14 +570,14 @@ var QrpcTaskRegistry = class {
   }
   waitTimeout(call) {
     if (call.deadline !== void 0) {
-      return Math.max(1, call.deadline - Date.now());
+      return Math.max(1, call.deadline - this.now());
     }
     return this.defaultWaitTimeoutMs;
   }
   async finish(taskId, status, patch) {
     await this.store.update(taskId, {
       status,
-      expiresAt: Date.now() + this.taskTtlMs,
+      expiresAt: this.now() + this.taskTtlMs,
       ...patch
     });
   }
@@ -557,7 +590,7 @@ var QrpcTaskRegistry = class {
       return void 0;
     }
     this.checkOwner(record, owner);
-    if (record.expiresAt !== void 0 && record.expiresAt <= Date.now()) {
+    if (record.expiresAt !== void 0 && record.expiresAt <= this.now()) {
       return { ...record, status: "expired" };
     }
     return record;
@@ -599,7 +632,7 @@ var QrpcTaskRegistry = class {
   }
   async wait(taskId, timeoutMs) {
     const waitMs = timeoutMs ?? this.defaultWaitTimeoutMs;
-    const deadline = Date.now() + waitMs;
+    const deadline = this.now() + waitMs;
     while (true) {
       if (this.store.purgeExpired) {
         await this.store.purgeExpired();
@@ -612,13 +645,13 @@ var QrpcTaskRegistry = class {
           origin: "remote"
         });
       }
-      if (record.expiresAt !== void 0 && record.expiresAt <= Date.now()) {
+      if (record.expiresAt !== void 0 && record.expiresAt <= this.now()) {
         return { ...record, status: "expired" };
       }
       if (isTerminal(record.status)) {
         return record;
       }
-      if (Date.now() >= deadline) {
+      if (this.now() >= deadline) {
         throw new QrpcError({
           code: QrpcErrorCode.TIMEOUT,
           message: `Task '${taskId}' wait timeout after ${waitMs}ms.`,
@@ -638,12 +671,16 @@ var QrpcTaskRegistry = class {
     }
   }
 };
+var currentTaskOwner = () => {
+  const call = getRpcCallContext();
+  return call?.user?.id;
+};
 var QrpcTaskService = class {
   constructor(registry) {
     this.registry = registry;
   }
   async get(taskId) {
-    const record = await this.registry.get(taskId, this.owner());
+    const record = await this.registry.get(taskId, currentTaskOwner());
     if (!record) {
       throw new QrpcError({
         code: QrpcErrorCode.TASK_NOT_FOUND,
@@ -654,7 +691,7 @@ var QrpcTaskService = class {
     return record;
   }
   async getByIdempotencyKey(idempotencyKey) {
-    const record = await this.registry.getByIdempotencyKey(idempotencyKey, this.owner());
+    const record = await this.registry.getByIdempotencyKey(idempotencyKey, currentTaskOwner());
     if (!record) {
       throw new QrpcError({
         code: QrpcErrorCode.TASK_NOT_FOUND,
@@ -665,14 +702,10 @@ var QrpcTaskService = class {
     return record;
   }
   async cancel(taskId) {
-    return this.registry.cancel(taskId, this.owner());
+    return this.registry.cancel(taskId, currentTaskOwner());
   }
   async wait(taskId, timeoutMs) {
     return this.registry.wait(taskId, timeoutMs);
-  }
-  owner() {
-    const call = getRpcCallContext();
-    return call?.user?.id ?? call?.meta?.owner;
   }
 };
 

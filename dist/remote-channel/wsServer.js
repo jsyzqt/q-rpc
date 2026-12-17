@@ -7,10 +7,12 @@ const wsFrame_1 = require("../utils/wsFrame");
 const random_id_1 = require("../utils/random-id");
 const dispatch_1 = require("./dispatch");
 const metrics_1 = require("../metrics");
+const policy_1 = require("../policy");
 const wsProtocol_1 = require("../wsProtocol");
 class WsConnection {
-    constructor(socket, pushTimeout, maxPendingPushes) {
+    constructor(socket, req, pushTimeout, maxPendingPushes) {
         this.socket = socket;
+        this.req = req;
         this.pushTimeout = pushTimeout;
         this.maxPendingPushes = maxPendingPushes;
         this.id = (0, random_id_1.getUniqueID)();
@@ -211,6 +213,7 @@ class QrpcWsServer {
         this.type = 'websocket';
         this.supportsServerPush = true;
         this.connections = new Map();
+        (0, policy_1.validatePolicyOptions)(options, qrpcServer);
         this.createContext = options.createContext;
         this.verifyClient = options.verifyClient;
         this.allowedOrigins = options.allowedOrigins;
@@ -220,6 +223,11 @@ class QrpcWsServer {
         this.heartbeatInterval = (_d = options.heartbeatInterval) !== null && _d !== void 0 ? _d : 0;
         this.taskRegistry = options.taskRegistry;
         this.metrics = options.metrics;
+        this.policy = options.policy;
+        this.taskPolicy = options.taskPolicy;
+        this.policyMode = options.policyMode;
+        this.policyTimeoutMs = options.policyTimeoutMs;
+        this.afterCallTimeoutMs = options.afterCallTimeoutMs;
         if (options.wss) {
             this.wss = options.wss;
             this.ownsWss = false;
@@ -348,7 +356,7 @@ class QrpcWsServer {
             }
             return;
         }
-        const connection = new WsConnection(socket, this.pushTimeout, this.maxPendingPushes);
+        const connection = new WsConnection(socket, req, this.pushTimeout, this.maxPendingPushes);
         try {
             connection.context = (_a = this.createContext) === null || _a === void 0 ? void 0 : _a.call(this, socket, req, connection);
         }
@@ -478,6 +486,17 @@ class QrpcWsServer {
     async handleCall(connection, message) {
         var _a, _b, _c;
         var _d, _e;
+        if (connection.inflight.has(message.id)) {
+            await connection.sendResult(message.id, {
+                isErr: true,
+                error: {
+                    code: errors_1.QrpcErrorCode.DUPLICATE_REQUEST_ID,
+                    message: `Duplicate request id '${message.id}'.`,
+                    origin: 'remote',
+                },
+            });
+            return;
+        }
         if (connection.inflight.size >= this.maxConcurrentCalls) {
             await connection.sendResult(message.id, {
                 isErr: true,
@@ -498,6 +517,15 @@ class QrpcWsServer {
             additionID: (_e = message.service) !== null && _e !== void 0 ? _e : 'default',
             id: message.id,
         };
+        const policyInput = {
+            transport: 'websocket',
+            socket: connection.socket,
+            req: connection.req,
+            connection,
+            connectionContext: connection.context,
+            request,
+            kind: 'call',
+        };
         try {
             const response = await (0, dispatch_1.dispatchCall)(this.qrpcServer, request, {
                 transport: 'websocket',
@@ -509,6 +537,13 @@ class QrpcWsServer {
                 meta: message.meta,
                 taskRegistry: this.taskRegistry,
                 metrics: this.metrics,
+                policy: this.policy,
+                taskPolicy: this.taskPolicy,
+                policyMode: this.policyMode,
+                policyTimeoutMs: this.policyTimeoutMs,
+                afterCallTimeoutMs: this.afterCallTimeoutMs,
+                kind: 'call',
+                policyInput,
             });
             if (!controller.signal.aborted) {
                 await connection.sendResult(message.id, response);
@@ -527,11 +562,27 @@ class QrpcWsServer {
             additionID: (_b = message.service) !== null && _b !== void 0 ? _b : 'default',
             id: `notify_${(0, random_id_1.getUniqueID)()}`,
         };
+        const policyInput = {
+            transport: 'websocket',
+            socket: connection.socket,
+            req: connection.req,
+            connection,
+            connectionContext: connection.context,
+            request,
+            kind: 'notify',
+        };
         void (0, dispatch_1.dispatchCall)(this.qrpcServer, request, {
             transport: 'websocket',
             extra: [connection.context, connection, { meta: message.meta, notify: true }],
             meta: message.meta,
             metrics: this.metrics,
+            policy: this.policy,
+            taskPolicy: this.taskPolicy,
+            policyMode: this.policyMode,
+            policyTimeoutMs: this.policyTimeoutMs,
+            afterCallTimeoutMs: this.afterCallTimeoutMs,
+            kind: 'notify',
+            policyInput,
         }).catch(() => undefined);
     }
     async handleCancel(connection, message) {

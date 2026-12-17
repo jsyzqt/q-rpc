@@ -128,6 +128,20 @@ class qRPCServer {
     regSev() {
         return this.registerService;
     }
+    /** Resolve the canonical route and method allowlist without executing it. */
+    resolveRoute(reqData) {
+        const method = reqData.method;
+        const callable = this.serviceMethods.some(name => name === method);
+        return {
+            service: reqData.additionID,
+            method,
+            found: true,
+            callable,
+        };
+    }
+    validatePolicySupport() {
+        // qRPCServer always provides a side-effect-free route resolver.
+    }
     checkRequestType(reqData) {
         var _a;
         if (this.supportedClientVersions && reqData && !this.supportedClientVersions.includes(reqData.mjRPCClient)) {
@@ -207,6 +221,11 @@ class qRPCServer {
     //     }
     //     return true;
     // }
+    /**
+     * Low-level method execution entry. In protected deployments transports must
+     * use dispatchCall/dispatchRequest so validation, route resolution and
+     * policy hooks run before this method; direct calls bypass ServerPolicy.
+     */
     async parseMethod(reqData, ...args) {
         var _a;
         // try {

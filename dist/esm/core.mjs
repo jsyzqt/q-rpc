@@ -12,6 +12,7 @@ var __export = (target, all) => {
 
 // src/context.ts
 var CALL_CONTEXT_MARKER = /* @__PURE__ */ Symbol("qrpc.callContext");
+var CALL_REPLAYED_MARKER = /* @__PURE__ */ Symbol("qrpc.callReplayed");
 var markCallContext = (context) => {
   Object.defineProperty(context, CALL_CONTEXT_MARKER, {
     value: true,
@@ -21,6 +22,16 @@ var markCallContext = (context) => {
 };
 var isQrpcCallContext = (value) => {
   return !!value && typeof value === "object" && value[CALL_CONTEXT_MARKER] === true;
+};
+var markCallReplayed = (context) => {
+  Object.defineProperty(context, CALL_REPLAYED_MARKER, {
+    value: true,
+    enumerable: false,
+    configurable: true
+  });
+};
+var isCallReplayed = (context) => {
+  return !!context && context[CALL_REPLAYED_MARKER] === true;
 };
 
 // src/errors.ts
@@ -271,6 +282,19 @@ var qRPCServer = class {
   regSev() {
     return this.registerService;
   }
+  /** Resolve the canonical route and method allowlist without executing it. */
+  resolveRoute(reqData) {
+    const method = reqData.method;
+    const callable = this.serviceMethods.some((name) => name === method);
+    return {
+      service: reqData.additionID,
+      method,
+      found: true,
+      callable
+    };
+  }
+  validatePolicySupport() {
+  }
   checkRequestType(reqData) {
     if (this.supportedClientVersions && reqData && !this.supportedClientVersions.includes(reqData.mjRPCClient)) {
       throw new QrpcError({
@@ -348,6 +372,11 @@ var qRPCServer = class {
   //     }
   //     return true;
   // }
+  /**
+   * Low-level method execution entry. In protected deployments transports must
+   * use dispatchCall/dispatchRequest so validation, route resolution and
+   * policy hooks run before this method; direct calls bypass ServerPolicy.
+   */
   async parseMethod(reqData, ...args) {
     for (let methodName of this.serviceMethods) {
       if (methodName === reqData.method) {
@@ -408,7 +437,8 @@ var SequentialTaskIdGenerator = class {
   }
 };
 var InMemoryTaskStore = class {
-  constructor() {
+  constructor(clock = () => Date.now()) {
+    this.clock = clock;
     this.tasks = /* @__PURE__ */ new Map();
     this.idempotency = /* @__PURE__ */ new Map();
   }
@@ -436,7 +466,7 @@ var InMemoryTaskStore = class {
     if (!record) {
       return;
     }
-    Object.assign(record, patch, { updatedAt: Date.now() });
+    Object.assign(record, patch, { updatedAt: this.clock() });
   }
   delete(taskId) {
     const record = this.tasks.get(taskId);
@@ -449,7 +479,7 @@ var InMemoryTaskStore = class {
     const taskId = this.idempotency.get(key);
     return taskId ? this.tasks.get(taskId) : void 0;
   }
-  purgeExpired(now = Date.now()) {
+  purgeExpired(now = this.clock()) {
     for (const [taskId, record] of this.tasks) {
       if (record.expiresAt !== void 0 && record.expiresAt <= now) {
         this.tasks.delete(taskId);
@@ -469,19 +499,23 @@ var delay = (ms) => new Promise((resolve) => {
 var QrpcTaskRegistry = class {
   constructor(options = {}) {
     this.inflight = /* @__PURE__ */ new Map();
-    this.store = options.store ?? new InMemoryTaskStore();
+    this.clock = options.clock ?? (() => Date.now());
+    this.store = options.store ?? new InMemoryTaskStore(this.clock);
     this.idGenerator = options.idGenerator ?? new SequentialTaskIdGenerator();
     this.taskTtlMs = options.taskTtlMs ?? 5 * 60 * 1e3;
     this.defaultWaitTimeoutMs = options.defaultWaitTimeoutMs ?? 3e4;
     this.pollIntervalMs = options.pollIntervalMs ?? 25;
   }
+  now() {
+    return this.clock();
+  }
   get taskStore() {
     return this.store;
   }
   async execute(request, call, executor) {
-    const now = Date.now();
+    const now = this.now();
     const idempotencyKey = call.idempotencyKey;
-    const owner = call.user?.id ?? call.meta?.owner;
+    const owner = call.user?.id;
     let existing;
     if (idempotencyKey && this.store.findByIdempotencyKey) {
       existing = await this.store.findByIdempotencyKey(idempotencyKey);
@@ -490,6 +524,7 @@ var QrpcTaskRegistry = class {
     }
     if (existing) {
       call.taskId = existing.taskId;
+      markCallReplayed(call);
       return this.replayOrWait(existing, call);
     }
     const taskId = call.taskId ?? await this.idGenerator.next({
@@ -512,6 +547,7 @@ var QrpcTaskRegistry = class {
     const begun = await this.store.begin(record);
     if (!begun.created) {
       call.taskId = begun.record.taskId;
+      markCallReplayed(call);
       return this.replayOrWait(begun.record, call);
     }
     call.taskId = record.taskId;
@@ -588,14 +624,14 @@ var QrpcTaskRegistry = class {
   }
   waitTimeout(call) {
     if (call.deadline !== void 0) {
-      return Math.max(1, call.deadline - Date.now());
+      return Math.max(1, call.deadline - this.now());
     }
     return this.defaultWaitTimeoutMs;
   }
   async finish(taskId, status, patch) {
     await this.store.update(taskId, {
       status,
-      expiresAt: Date.now() + this.taskTtlMs,
+      expiresAt: this.now() + this.taskTtlMs,
       ...patch
     });
   }
@@ -608,7 +644,7 @@ var QrpcTaskRegistry = class {
       return void 0;
     }
     this.checkOwner(record, owner);
-    if (record.expiresAt !== void 0 && record.expiresAt <= Date.now()) {
+    if (record.expiresAt !== void 0 && record.expiresAt <= this.now()) {
       return { ...record, status: "expired" };
     }
     return record;
@@ -650,7 +686,7 @@ var QrpcTaskRegistry = class {
   }
   async wait(taskId, timeoutMs) {
     const waitMs = timeoutMs ?? this.defaultWaitTimeoutMs;
-    const deadline = Date.now() + waitMs;
+    const deadline = this.now() + waitMs;
     while (true) {
       if (this.store.purgeExpired) {
         await this.store.purgeExpired();
@@ -663,13 +699,13 @@ var QrpcTaskRegistry = class {
           origin: "remote"
         });
       }
-      if (record.expiresAt !== void 0 && record.expiresAt <= Date.now()) {
+      if (record.expiresAt !== void 0 && record.expiresAt <= this.now()) {
         return { ...record, status: "expired" };
       }
       if (isTerminal(record.status)) {
         return record;
       }
-      if (Date.now() >= deadline) {
+      if (this.now() >= deadline) {
         throw new QrpcError({
           code: QrpcErrorCode.TIMEOUT,
           message: `Task '${taskId}' wait timeout after ${waitMs}ms.`,
@@ -689,12 +725,16 @@ var QrpcTaskRegistry = class {
     }
   }
 };
+var currentTaskOwner = () => {
+  const call = getRpcCallContext();
+  return call?.user?.id;
+};
 var QrpcTaskService = class {
   constructor(registry) {
     this.registry = registry;
   }
   async get(taskId) {
-    const record = await this.registry.get(taskId, this.owner());
+    const record = await this.registry.get(taskId, currentTaskOwner());
     if (!record) {
       throw new QrpcError({
         code: QrpcErrorCode.TASK_NOT_FOUND,
@@ -705,7 +745,7 @@ var QrpcTaskService = class {
     return record;
   }
   async getByIdempotencyKey(idempotencyKey) {
-    const record = await this.registry.getByIdempotencyKey(idempotencyKey, this.owner());
+    const record = await this.registry.getByIdempotencyKey(idempotencyKey, currentTaskOwner());
     if (!record) {
       throw new QrpcError({
         code: QrpcErrorCode.TASK_NOT_FOUND,
@@ -716,14 +756,10 @@ var QrpcTaskService = class {
     return record;
   }
   async cancel(taskId) {
-    return this.registry.cancel(taskId, this.owner());
+    return this.registry.cancel(taskId, currentTaskOwner());
   }
   async wait(taskId, timeoutMs) {
     return this.registry.wait(taskId, timeoutMs);
-  }
-  owner() {
-    const call = getRpcCallContext();
-    return call?.user?.id ?? call?.meta?.owner;
   }
 };
 
@@ -1014,6 +1050,7 @@ var QrpcMetricsRegistry = class {
 };
 
 // src/registry.ts
+var DEFAULT_SERVICE_NAME = "default";
 var toDispatcher = (service, options) => {
   if (service && typeof service.parseMethod === "function" && typeof service.checkRequestType === "function") {
     return service;
@@ -1039,6 +1076,69 @@ var QrpcServiceRegistry = class {
   }
   resolve(additionID) {
     return this.dispatchers.get(additionID) ?? this.fallback;
+  }
+  resolveTarget(additionID) {
+    const explicit = this.dispatchers.get(additionID);
+    if (explicit) {
+      return { dispatcher: explicit, service: additionID };
+    }
+    if (this.fallback) {
+      return { dispatcher: this.fallback, service: DEFAULT_SERVICE_NAME };
+    }
+    return void 0;
+  }
+  resolveRoute(reqData) {
+    const target = this.resolveTarget(reqData.additionID);
+    if (!target) {
+      return {
+        service: reqData.additionID,
+        method: reqData.method,
+        found: false,
+        callable: false
+      };
+    }
+    const resolver = target.dispatcher.resolveRoute;
+    if (!resolver) {
+      return {
+        service: target.service,
+        method: reqData.method,
+        found: true,
+        callable: true
+      };
+    }
+    const mapResult = (resolved) => ({
+      service: target.service,
+      method: resolved.method,
+      found: resolved.found,
+      callable: resolved.callable
+    });
+    const result = resolver.call(target.dispatcher, reqData);
+    if (result && typeof result.then === "function") {
+      return Promise.resolve(result).then(mapResult);
+    }
+    return mapResult(result);
+  }
+  validatePolicySupport() {
+    const seen = /* @__PURE__ */ new Set();
+    const check = (dispatcher) => {
+      if (seen.has(dispatcher)) {
+        return;
+      }
+      seen.add(dispatcher);
+      if (typeof dispatcher.validatePolicySupport === "function") {
+        dispatcher.validatePolicySupport();
+        return;
+      }
+      if (typeof dispatcher.resolveRoute !== "function") {
+        throw new Error("Protected mode requires every registered dispatcher to provide resolveRoute().");
+      }
+    };
+    for (const dispatcher of this.dispatchers.values()) {
+      check(dispatcher);
+    }
+    if (this.fallback) {
+      check(this.fallback);
+    }
   }
   checkRequestType(reqData) {
     const dispatcher = this.resolve(reqData.additionID);
@@ -2470,6 +2570,162 @@ __export(remote_channel_exports, {
   rpcErrorResponse: () => rpcErrorResponse
 });
 
+// src/policy.ts
+var DEFAULT_POLICY_TIMEOUT_MS = 1e4;
+var DEFAULT_AFTER_CALL_TIMEOUT_MS = 1e3;
+var assertFunction = (value, name) => {
+  if (typeof value !== "function") {
+    throw new Error(`${name} must be a function.`);
+  }
+};
+var validateDuration = (value, name, fallback) => {
+  if (value === void 0) {
+    return fallback;
+  }
+  if (!Number.isFinite(value) || value < 0) {
+    throw new Error(`${name} must be a non-negative finite number.`);
+  }
+  return value;
+};
+var validateDispatcherSupport = (dispatcher) => {
+  const candidate = dispatcher;
+  if (typeof candidate.validatePolicySupport === "function") {
+    candidate.validatePolicySupport();
+    return;
+  }
+  if (typeof candidate.resolveRoute !== "function") {
+    throw new Error("Protected mode requires dispatcher.resolveRoute() or a route adapter.");
+  }
+};
+var validatePolicyOptions = (options, dispatcher) => {
+  const mode = options.policyMode ?? "disabled";
+  if (mode !== "disabled" && mode !== "required") {
+    throw new Error(`Unsupported policyMode '${String(mode)}'.`);
+  }
+  const hasPolicy = options.policy !== void 0;
+  const hasTaskPolicy = options.taskPolicy !== void 0;
+  if (mode === "required" || hasPolicy || hasTaskPolicy) {
+    if (!hasPolicy || !hasTaskPolicy) {
+      throw new Error("Protected mode requires both policy and taskPolicy.");
+    }
+    const policy = options.policy;
+    assertFunction(policy.resolveContext, "policy.resolveContext");
+    assertFunction(policy.beforeCall, "policy.beforeCall");
+    if (policy.afterCall !== void 0) {
+      assertFunction(policy.afterCall, "policy.afterCall");
+    }
+    if (policy.mapLegacyUser !== void 0) {
+      assertFunction(policy.mapLegacyUser, "policy.mapLegacyUser");
+    }
+    const taskPolicy = options.taskPolicy;
+    assertFunction(taskPolicy.getTaskScope, "taskPolicy.getTaskScope");
+    assertFunction(taskPolicy.authorizeTask, "taskPolicy.authorizeTask");
+    if (taskPolicy.getTaskResourceId !== void 0) {
+      assertFunction(taskPolicy.getTaskResourceId, "taskPolicy.getTaskResourceId");
+    }
+    if (dispatcher) {
+      validateDispatcherSupport(dispatcher);
+    }
+  }
+  return {
+    enabled: hasPolicy && hasTaskPolicy,
+    timeoutMs: validateDuration(options.policyTimeoutMs, "policyTimeoutMs", DEFAULT_POLICY_TIMEOUT_MS),
+    afterCallTimeoutMs: validateDuration(
+      options.afterCallTimeoutMs,
+      "afterCallTimeoutMs",
+      DEFAULT_AFTER_CALL_TIMEOUT_MS
+    )
+  };
+};
+var cloneAndFreeze = (value, seen) => {
+  if (value === null || typeof value !== "object") {
+    return value;
+  }
+  if (seen.has(value)) {
+    return seen.get(value);
+  }
+  if (value instanceof Date) {
+    return new Date(value.getTime());
+  }
+  const isArray = Array.isArray(value);
+  const proto = Object.getPrototypeOf(value);
+  if (!isArray && proto !== Object.prototype && proto !== null) {
+    return value;
+  }
+  const out = isArray ? [] : {};
+  seen.set(value, out);
+  for (const key of Object.keys(value)) {
+    Object.defineProperty(out, key, {
+      value: cloneAndFreeze(value[key], seen),
+      enumerable: true,
+      configurable: true,
+      writable: true
+    });
+  }
+  return Object.freeze(out);
+};
+var snapshotContext = (value) => {
+  if (value === null || typeof value !== "object") {
+    return value;
+  }
+  return cloneAndFreeze(value, /* @__PURE__ */ new WeakMap());
+};
+var buildPolicyCall = (call, context, kind, args) => {
+  const view = {
+    requestId: call.requestId,
+    service: call.service,
+    method: call.method,
+    transport: call.transport,
+    taskId: call.taskId,
+    idempotencyKey: call.idempotencyKey,
+    deadline: call.deadline,
+    signal: call.signal,
+    meta: call.meta ? Object.freeze({ ...call.meta }) : void 0,
+    user: call.user,
+    startedAt: call.startedAt,
+    context,
+    kind,
+    args: Object.freeze([...args])
+  };
+  return Object.freeze(view);
+};
+var runPolicyHook = (label, timeoutMs, invoke) => {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let timer;
+    const finish = (callback) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      if (timer !== void 0) {
+        clearTimeout(timer);
+      }
+      callback();
+    };
+    if (timeoutMs > 0) {
+      timer = setTimeout(() => {
+        finish(() => reject(new QrpcError({
+          code: QrpcErrorCode.TIMEOUT,
+          message: `Policy ${label} timed out.`,
+          origin: "remote"
+        })));
+      }, timeoutMs);
+    }
+    let result;
+    try {
+      result = invoke();
+    } catch (e) {
+      finish(() => reject(e));
+      return;
+    }
+    Promise.resolve(result).then(
+      (value) => finish(() => resolve(value)),
+      (error) => finish(() => reject(error))
+    );
+  });
+};
+
 // src/remote-channel/dispatch.ts
 var rpcErrorResponse = (e, errMsg = "Error occours when handling request data.") => {
   if (e instanceof QrpcError) {
@@ -2485,7 +2741,61 @@ var rpcErrorResponse = (e, errMsg = "Error occours when handling request data.")
     }
   };
 };
+var safeError = (code, message) => ({
+  isErr: true,
+  error: { code, message, origin: "remote" }
+});
+var policyErrorResponse = (e, label) => {
+  if (e instanceof QrpcError) {
+    const error = {
+      code: e.code,
+      message: e.message,
+      origin: "remote"
+    };
+    return { isErr: true, error };
+  }
+  const message = label === "resolveContext" ? "Failed to build call context." : label === "beforeCall" ? "Call authorization failed." : "Policy evaluation failed.";
+  return safeError(QrpcErrorCode.INTERNAL_ERROR, message);
+};
+var emitMetric = (metrics, event) => {
+  if (!metrics?.onMetric) {
+    return;
+  }
+  try {
+    const result = metrics.onMetric(event);
+    if (result && typeof result.then === "function") {
+      result.then(void 0, () => void 0);
+    }
+  } catch (e) {
+  }
+};
+var buildOutcome = (response, call, started, rejectedByPolicy) => {
+  let status = "ok";
+  if (rejectedByPolicy) {
+    status = "rejected";
+  } else if (response.isErr) {
+    status = response.error?.code === QrpcErrorCode.CANCELLED ? "cancelled" : "failed";
+  }
+  return {
+    status,
+    replayed: isCallReplayed(call),
+    durationMs: Math.max(0, Date.now() - started),
+    code: response.error?.code
+  };
+};
 var dispatchCall = async (qrpcServer, request, options = {}) => {
+  let policyValidation;
+  try {
+    policyValidation = validatePolicyOptions(options, qrpcServer);
+  } catch (e) {
+    return safeError(QrpcErrorCode.INTERNAL_ERROR, "Invalid policy configuration.");
+  }
+  const policyEnabled = policyValidation.enabled;
+  const policyTimeoutMs = policyValidation.timeoutMs;
+  const afterCallTimeoutMs = policyValidation.afterCallTimeoutMs;
+  const kind = options.kind ?? "call";
+  const args = Object.freeze([...request.args ?? []]);
+  const started = Date.now();
   const call = {
     requestId: request.id,
     service: request.additionID,
@@ -2497,42 +2807,156 @@ var dispatchCall = async (qrpcServer, request, options = {}) => {
     signal: options.signal,
     meta: options.meta,
     user: options.user,
-    startedAt: Date.now()
+    startedAt: started,
+    kind,
+    args
   };
-  const execute = async () => {
-    try {
-      qrpcServer.checkRequestType(request);
-      return await qrpcServer.parseMethod(request, ...options.extra ?? [], markCallContext(call));
-    } catch (e) {
-      return rpcErrorResponse(e);
-    }
-  };
-  const useTask = !!options.taskRegistry && (options.idempotencyKey !== void 0 || options.taskId !== void 0 || options.meta?.task === true);
-  const started = Date.now();
   let response;
+  let route;
+  let enteredBeforeCall = false;
+  let rejectedByPolicy = false;
+  let contextSnapshot;
+  let beforeCallView;
   try {
-    response = useTask ? await options.taskRegistry.execute(request, call, execute) : await execute();
+    qrpcServer.checkRequestType(request);
+    const resolver = qrpcServer.resolveRoute;
+    if (resolver) {
+      route = await resolver.call(qrpcServer, request);
+      if (!route.found) {
+        response = safeError(
+          QrpcErrorCode.SERVICE_NOT_FOUND,
+          `No service registered for additionID '${request.additionID}'.`
+        );
+      } else if (!route.callable) {
+        response = safeError(QrpcErrorCode.METHOD_NOT_FOUND, "No specified Method.");
+      } else {
+        call.service = route.service;
+        call.method = route.method;
+      }
+    } else if (policyEnabled) {
+      response = safeError(QrpcErrorCode.INTERNAL_ERROR, "Policy route resolver unavailable.");
+    } else {
+      route = {
+        service: request.additionID,
+        method: request.method,
+        found: true,
+        callable: true
+      };
+    }
+    if (!response && policyEnabled) {
+      const policy = options.policy;
+      const input = options.policyInput !== void 0 ? options.policyInput : {
+        transport: call.transport,
+        request,
+        extra: options.extra,
+        kind
+      };
+      try {
+        const resolved = await runPolicyHook(
+          "resolveContext",
+          policyTimeoutMs,
+          () => policy.resolveContext(input)
+        );
+        if (resolved === null || resolved === void 0) {
+          throw new QrpcError({
+            code: QrpcErrorCode.UNAUTHORIZED,
+            message: "Unauthorized.",
+            origin: "remote"
+          });
+        }
+        contextSnapshot = snapshotContext(resolved);
+        call.context = contextSnapshot;
+        if (policy.mapLegacyUser) {
+          call.user = await runPolicyHook(
+            "resolveContext",
+            policyTimeoutMs,
+            () => policy.mapLegacyUser(contextSnapshot)
+          );
+        } else {
+          call.user = void 0;
+        }
+        beforeCallView = buildPolicyCall(call, contextSnapshot, kind, args);
+      } catch (e) {
+        response = policyErrorResponse(e, "resolveContext");
+      }
+    }
+    if (!response && policyEnabled && beforeCallView) {
+      enteredBeforeCall = true;
+      try {
+        await runPolicyHook(
+          "beforeCall",
+          policyTimeoutMs,
+          () => options.policy.beforeCall(beforeCallView)
+        );
+      } catch (e) {
+        rejectedByPolicy = true;
+        response = policyErrorResponse(e, "beforeCall");
+      }
+    }
+    if (!response) {
+      const execute = async () => {
+        try {
+          return await qrpcServer.parseMethod(
+            request,
+            ...options.extra ?? [],
+            markCallContext(call)
+          );
+        } catch (e) {
+          return rpcErrorResponse(e);
+        }
+      };
+      const useTask = kind === "call" && !!options.taskRegistry && (options.idempotencyKey !== void 0 || options.taskId !== void 0 || options.meta?.task === true);
+      try {
+        response = useTask ? await options.taskRegistry.execute(request, call, execute) : await execute();
+      } catch (e) {
+        response = rpcErrorResponse(e);
+      }
+      if (call.taskId !== void 0) {
+        response.taskId = call.taskId;
+      }
+    }
   } catch (e) {
     response = rpcErrorResponse(e);
   }
-  if (call.taskId !== void 0) {
-    response.taskId = call.taskId;
+  if (!response) {
+    response = safeError(QrpcErrorCode.INTERNAL_ERROR, "Error occours when handling request data.");
+  }
+  const finalCall = call;
+  if (contextSnapshot !== void 0 && finalCall.context === void 0) {
+    finalCall.context = contextSnapshot;
+  }
+  if (enteredBeforeCall && policyEnabled && options.policy?.afterCall) {
+    const outcome = buildOutcome(response, finalCall, started, rejectedByPolicy);
+    const view = buildPolicyCall(
+      finalCall,
+      contextSnapshot ?? finalCall.context,
+      kind,
+      args
+    );
+    try {
+      await runPolicyHook(
+        "afterCall",
+        afterCallTimeoutMs,
+        () => options.policy.afterCall(view, outcome)
+      );
+    } catch (e) {
+    }
   }
   if (options.metrics) {
     const labels = {
-      transport: call.transport,
-      service: call.service,
-      method: call.method
+      transport: finalCall.transport,
+      service: route?.found ? route.service : "unknown",
+      method: route?.found ? route.method : "unknown"
     };
     const now = Date.now();
-    options.metrics.onMetric?.({
+    emitMetric(options.metrics, {
       name: QrpcMetricName.CALL_TOTAL,
       type: "counter",
       value: 1,
       labels,
       timestamp: started
     });
-    options.metrics.onMetric?.({
+    emitMetric(options.metrics, {
       name: QrpcMetricName.CALL_DURATION_MS,
       type: "histogram",
       value: now - started,
@@ -2540,7 +2964,7 @@ var dispatchCall = async (qrpcServer, request, options = {}) => {
       timestamp: now
     });
     if (response.isErr) {
-      options.metrics.onMetric?.({
+      emitMetric(options.metrics, {
         name: QrpcMetricName.CALL_ERRORS_TOTAL,
         type: "counter",
         value: 1,
@@ -2639,6 +3063,12 @@ var runMethods = async (qrpcServer, req, res, rpcReq, dispatchOptions) => {
       meta = void 0;
     }
   }
+  const policyInput = {
+    transport: "http",
+    req,
+    res,
+    request: rpcReq
+  };
   const response = await dispatchCall(qrpcServer, rpcReq, {
     transport: "http",
     extra: [req, res],
@@ -2647,7 +3077,13 @@ var runMethods = async (qrpcServer, req, res, rpcReq, dispatchOptions) => {
     deadline: deadlineHeader ? Number(deadlineHeader) : void 0,
     meta,
     taskRegistry: dispatchOptions?.taskRegistry,
-    metrics: dispatchOptions?.metrics
+    metrics: dispatchOptions?.metrics,
+    policy: dispatchOptions?.policy,
+    taskPolicy: dispatchOptions?.taskPolicy,
+    policyMode: dispatchOptions?.policyMode,
+    policyTimeoutMs: dispatchOptions?.policyTimeoutMs,
+    afterCallTimeoutMs: dispatchOptions?.afterCallTimeoutMs,
+    policyInput
   });
   await respond(res, response);
 };
@@ -2676,6 +3112,7 @@ var QrpcParser = class {
    * `multipart/form-data` requests, and returns binary responses as multipart.
    */
   static rpc(qrpcServer, bodyParserOptions, multerOptions, dispatchOptions) {
+    validatePolicyOptions(dispatchOptions ?? {}, qrpcServer);
     return [
       createMultipartParser(multerOptions).any(),
       bodyParser.json(createBodyParserOptions(bodyParserOptions)),
@@ -2697,6 +3134,7 @@ var QrpcParser = class {
     ];
   }
   static rpcJson(qrpcServer, bodyParserOptions, dispatchOptions) {
+    validatePolicyOptions(dispatchOptions ?? {}, qrpcServer);
     return [
       bodyParser.json(createBodyParserOptions(bodyParserOptions)),
       asyncHandler(async (req, res, next) => {
@@ -2717,6 +3155,7 @@ var QrpcParser = class {
     ];
   }
   static rpcMultipart(qrpcServer, multerOptions, dispatchOptions) {
+    validatePolicyOptions(dispatchOptions ?? {}, qrpcServer);
     return [
       createMultipartParser(multerOptions).any(),
       asyncHandler(async (req, res, next) => {
@@ -2753,8 +3192,9 @@ var HttpServerTransport = class {
 // src/remote-channel/wsServer.ts
 import { WebSocketServer, WebSocket as WebSocket2 } from "ws";
 var WsConnection = class {
-  constructor(socket, pushTimeout, maxPendingPushes) {
+  constructor(socket, req, pushTimeout, maxPendingPushes) {
     this.socket = socket;
+    this.req = req;
     this.pushTimeout = pushTimeout;
     this.maxPendingPushes = maxPendingPushes;
     this.id = getUniqueID();
@@ -2954,6 +3394,7 @@ var QrpcWsServer = class {
     this.type = "websocket";
     this.supportsServerPush = true;
     this.connections = /* @__PURE__ */ new Map();
+    validatePolicyOptions(options, qrpcServer);
     this.createContext = options.createContext;
     this.verifyClient = options.verifyClient;
     this.allowedOrigins = options.allowedOrigins;
@@ -2963,6 +3404,11 @@ var QrpcWsServer = class {
     this.heartbeatInterval = options.heartbeatInterval ?? 0;
     this.taskRegistry = options.taskRegistry;
     this.metrics = options.metrics;
+    this.policy = options.policy;
+    this.taskPolicy = options.taskPolicy;
+    this.policyMode = options.policyMode;
+    this.policyTimeoutMs = options.policyTimeoutMs;
+    this.afterCallTimeoutMs = options.afterCallTimeoutMs;
     if (options.wss) {
       this.wss = options.wss;
       this.ownsWss = false;
@@ -3089,7 +3535,7 @@ var QrpcWsServer = class {
       }
       return;
     }
-    const connection = new WsConnection(socket, this.pushTimeout, this.maxPendingPushes);
+    const connection = new WsConnection(socket, req, this.pushTimeout, this.maxPendingPushes);
     try {
       connection.context = this.createContext?.(socket, req, connection);
     } catch (e) {
@@ -3206,6 +3652,17 @@ var QrpcWsServer = class {
     }
   }
   async handleCall(connection, message) {
+    if (connection.inflight.has(message.id)) {
+      await connection.sendResult(message.id, {
+        isErr: true,
+        error: {
+          code: QrpcErrorCode.DUPLICATE_REQUEST_ID,
+          message: `Duplicate request id '${message.id}'.`,
+          origin: "remote"
+        }
+      });
+      return;
+    }
     if (connection.inflight.size >= this.maxConcurrentCalls) {
       await connection.sendResult(message.id, {
         isErr: true,
@@ -3226,6 +3683,15 @@ var QrpcWsServer = class {
       additionID: message.service ?? "default",
       id: message.id
     };
+    const policyInput = {
+      transport: "websocket",
+      socket: connection.socket,
+      req: connection.req,
+      connection,
+      connectionContext: connection.context,
+      request,
+      kind: "call"
+    };
     try {
       const response = await dispatchCall(this.qrpcServer, request, {
         transport: "websocket",
@@ -3236,7 +3702,14 @@ var QrpcWsServer = class {
         deadline: message.meta?.deadline,
         meta: message.meta,
         taskRegistry: this.taskRegistry,
-        metrics: this.metrics
+        metrics: this.metrics,
+        policy: this.policy,
+        taskPolicy: this.taskPolicy,
+        policyMode: this.policyMode,
+        policyTimeoutMs: this.policyTimeoutMs,
+        afterCallTimeoutMs: this.afterCallTimeoutMs,
+        kind: "call",
+        policyInput
       });
       if (!controller.signal.aborted) {
         await connection.sendResult(message.id, response);
@@ -3253,11 +3726,27 @@ var QrpcWsServer = class {
       additionID: message.service ?? "default",
       id: `notify_${getUniqueID()}`
     };
+    const policyInput = {
+      transport: "websocket",
+      socket: connection.socket,
+      req: connection.req,
+      connection,
+      connectionContext: connection.context,
+      request,
+      kind: "notify"
+    };
     void dispatchCall(this.qrpcServer, request, {
       transport: "websocket",
       extra: [connection.context, connection, { meta: message.meta, notify: true }],
       meta: message.meta,
-      metrics: this.metrics
+      metrics: this.metrics,
+      policy: this.policy,
+      taskPolicy: this.taskPolicy,
+      policyMode: this.policyMode,
+      policyTimeoutMs: this.policyTimeoutMs,
+      afterCallTimeoutMs: this.afterCallTimeoutMs,
+      kind: "notify",
+      policyInput
     }).catch(() => void 0);
   }
   async handleCancel(connection, message) {
@@ -3322,11 +3811,13 @@ export {
   QrpcClientFactory as clientFactory,
   createClientTransport,
   createServerTransport,
+  dispatchCall,
   dispatchRequest,
   getRpcCallContext,
   getRpcContext,
   httpStatusForError,
   qRPCServer,
-  rpcErrorResponse
+  rpcErrorResponse,
+  validatePolicyOptions
 };
 //# sourceMappingURL=core.mjs.map

@@ -1,6 +1,8 @@
 import { qRPCServer, QRPCServerOptions } from './remote';
-import { QrpcDispatcher, rpcRequest, rpcResponse } from './interfaces';
+import { QrpcDispatcher, QrpcResolvedRoute, rpcRequest, rpcResponse } from './interfaces';
 import { QrpcErrorCode } from './errors';
+
+const DEFAULT_SERVICE_NAME = 'default';
 
 const toDispatcher = (service: any, options?: QRPCServerOptions): QrpcDispatcher => {
     if (service && typeof service.parseMethod === 'function' && typeof service.checkRequestType === 'function') {
@@ -36,6 +38,74 @@ export class QrpcServiceRegistry implements QrpcDispatcher {
 
     private resolve(additionID: string): QrpcDispatcher | undefined {
         return this.dispatchers.get(additionID) ?? this.fallback;
+    }
+
+    private resolveTarget(additionID: string): { dispatcher: QrpcDispatcher; service: string } | undefined {
+        const explicit = this.dispatchers.get(additionID);
+        if (explicit) {
+            return { dispatcher: explicit, service: additionID };
+        }
+        if (this.fallback) {
+            return { dispatcher: this.fallback, service: DEFAULT_SERVICE_NAME };
+        }
+        return undefined;
+    }
+
+    public resolveRoute(reqData: rpcRequest): QrpcResolvedRoute | Promise<QrpcResolvedRoute> {
+        const target = this.resolveTarget(reqData.additionID);
+        if (!target) {
+            return {
+                service: reqData.additionID,
+                method: reqData.method,
+                found: false,
+                callable: false,
+            };
+        }
+        const resolver = target.dispatcher.resolveRoute;
+        if (!resolver) {
+            // Legacy custom dispatchers remain compatible when no policy is
+            // configured; protected mode rejects them in validatePolicySupport().
+            return {
+                service: target.service,
+                method: reqData.method,
+                found: true,
+                callable: true,
+            };
+        }
+        const mapResult = (resolved: QrpcResolvedRoute): QrpcResolvedRoute => ({
+            service: target.service,
+            method: resolved.method,
+            found: resolved.found,
+            callable: resolved.callable,
+        });
+        const result = resolver.call(target.dispatcher, reqData);
+        if (result && typeof (result as any).then === 'function') {
+            return Promise.resolve(result).then(mapResult);
+        }
+        return mapResult(result as QrpcResolvedRoute);
+    }
+
+    public validatePolicySupport(): void {
+        const seen = new Set<QrpcDispatcher>();
+        const check = (dispatcher: QrpcDispatcher): void => {
+            if (seen.has(dispatcher)) {
+                return;
+            }
+            seen.add(dispatcher);
+            if (typeof dispatcher.validatePolicySupport === 'function') {
+                dispatcher.validatePolicySupport();
+                return;
+            }
+            if (typeof dispatcher.resolveRoute !== 'function') {
+                throw new Error('Protected mode requires every registered dispatcher to provide resolveRoute().');
+            }
+        };
+        for (const dispatcher of this.dispatchers.values()) {
+            check(dispatcher);
+        }
+        if (this.fallback) {
+            check(this.fallback);
+        }
     }
 
     public checkRequestType(reqData: rpcRequest): boolean {
