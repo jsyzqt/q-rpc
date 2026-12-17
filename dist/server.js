@@ -14,7 +14,7 @@ var __exportStar = (this && this.__exportStar) || function(m, exports) {
     for (var p in m) if (p !== "default" && !Object.prototype.hasOwnProperty.call(exports, p)) __createBinding(exports, m, p);
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.createServerTransport = exports.validatePolicyOptions = exports.QrpcWsServer = exports.HttpServerTransport = exports.QrpcParser = exports.rpcErrorResponse = exports.dispatchRequest = exports.dispatchCall = exports.QrpcServiceRegistry = exports.httpStatusForError = exports.QrpcErrorCode = exports.QrpcError = exports.getRpcCallContext = exports.getRpcContext = exports.Server = exports.qRPCServer = void 0;
+exports.createServerTransport = exports.TASK_DIGEST_VERSION = exports.taskDigestsEqual = exports.canonicalizeTaskArgs = exports.computeTaskDigest = exports.redactText = exports.sanitizeValue = exports.emitQrpcLog = exports.getPolicyAuditQueueStats = exports.validatePolicyOptions = exports.QrpcWsServer = exports.HttpServerTransport = exports.QrpcParser = exports.rpcErrorResponse = exports.dispatchRequest = exports.dispatchCall = exports.QrpcServiceRegistry = exports.httpStatusForError = exports.QrpcErrorCode = exports.QrpcError = exports.getRpcCallContext = exports.getRpcContext = exports.Server = exports.qRPCServer = void 0;
 // Node.js server entry point.
 var remote_1 = require("./remote");
 Object.defineProperty(exports, "qRPCServer", { enumerable: true, get: function () { return remote_1.qRPCServer; } });
@@ -41,6 +41,16 @@ var wsServer_1 = require("./remote-channel/wsServer");
 Object.defineProperty(exports, "QrpcWsServer", { enumerable: true, get: function () { return wsServer_1.QrpcWsServer; } });
 var policy_1 = require("./policy");
 Object.defineProperty(exports, "validatePolicyOptions", { enumerable: true, get: function () { return policy_1.validatePolicyOptions; } });
+Object.defineProperty(exports, "getPolicyAuditQueueStats", { enumerable: true, get: function () { return policy_1.getPolicyAuditQueueStats; } });
+var redaction_1 = require("./utils/redaction");
+Object.defineProperty(exports, "emitQrpcLog", { enumerable: true, get: function () { return redaction_1.emitQrpcLog; } });
+Object.defineProperty(exports, "sanitizeValue", { enumerable: true, get: function () { return redaction_1.sanitizeValue; } });
+Object.defineProperty(exports, "redactText", { enumerable: true, get: function () { return redaction_1.redactText; } });
+var taskDigest_1 = require("./utils/taskDigest");
+Object.defineProperty(exports, "computeTaskDigest", { enumerable: true, get: function () { return taskDigest_1.computeTaskDigest; } });
+Object.defineProperty(exports, "canonicalizeTaskArgs", { enumerable: true, get: function () { return taskDigest_1.canonicalizeTaskArgs; } });
+Object.defineProperty(exports, "taskDigestsEqual", { enumerable: true, get: function () { return taskDigest_1.taskDigestsEqual; } });
+Object.defineProperty(exports, "TASK_DIGEST_VERSION", { enumerable: true, get: function () { return taskDigest_1.TASK_DIGEST_VERSION; } });
 var transport_server_1 = require("./transport-server");
 Object.defineProperty(exports, "createServerTransport", { enumerable: true, get: function () { return transport_server_1.createServerTransport; } });
 //# sourceMappingURL=server.js.map

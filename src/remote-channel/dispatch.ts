@@ -10,13 +10,15 @@ import {
 import { QrpcError, QrpcErrorCode, QrpcErrorInfo } from '../errors';
 import { isCallReplayed, markCallContext, setCallPolicyRuntime } from '../context';
 import { QRPC_TASK_SERVICE, QrpcTaskRegistry } from '../tasks';
-import { QrpcMetricName, QrpcMetricEvent, QrpcMetrics } from '../metrics';
+import { QrpcMetricName, QrpcMetrics, emitQrpcMetric } from '../metrics';
 import { serializationError } from '../utils/serializationError';
+import { emitQrpcLog, sanitizeErrorInfo } from '../utils/redaction';
 import {
     Call,
     Outcome,
     QrpcPolicyOptions,
     buildPolicyCall,
+    enqueueAuditHook,
     runPolicyHook,
     snapshotContext,
     validatePolicyOptions,
@@ -28,16 +30,16 @@ export const rpcErrorResponse = (
     errMsg: string = 'Error occours when handling request data.',
 ): rpcResponse => {
     if (e instanceof QrpcError) {
-        return { isErr: true, error: e.toInfo() };
+        return { isErr: true, error: sanitizeErrorInfo(e.toInfo()) };
     }
     return {
         isErr: true,
-        error: {
+        error: sanitizeErrorInfo({
             code: QrpcErrorCode.INTERNAL_ERROR,
             message: errMsg,
             origin: 'remote',
-            data: serializationError(e),
-        },
+            data: serializationError(e, { includeStack: false }),
+        }),
     };
 };
 
@@ -48,11 +50,11 @@ const safeError = (code: number, message: string): rpcResponse => ({
 
 const policyErrorResponse = (e: any, label: string): rpcResponse => {
     if (e instanceof QrpcError) {
-        const error: QrpcErrorInfo = {
+        const error: QrpcErrorInfo = sanitizeErrorInfo({
             code: e.code,
             message: e.message,
             origin: 'remote',
-        };
+        });
         return { isErr: true, error };
     }
     const message = label === 'resolveContext'
@@ -86,19 +88,7 @@ type InternalCall = QrpcCallContext & {
     args: readonly unknown[];
 };
 
-const emitMetric = (metrics: QrpcMetrics | undefined, event: QrpcMetricEvent): void => {
-    if (!metrics?.onMetric) {
-        return;
-    }
-    try {
-        const result: any = metrics.onMetric(event);
-        if (result && typeof result.then === 'function') {
-            result.then(undefined, () => undefined);
-        }
-    } catch (e) {
-        // Observation must never change the business result.
-    }
-};
+const emitMetric = emitQrpcMetric;
 
 const buildOutcome = (
     response: rpcResponse,
@@ -137,6 +127,7 @@ export const dispatchCall = async (
     const policyEnabled = policyValidation.enabled;
     const policyTimeoutMs = policyValidation.timeoutMs;
     const afterCallTimeoutMs = policyValidation.afterCallTimeoutMs;
+    const maxAuditQueue = policyValidation.maxAuditQueue;
     const kind = options.kind ?? 'call';
     const args = Object.freeze([...(request.args ?? [])]) as readonly unknown[];
     const started = Date.now();
@@ -158,6 +149,7 @@ export const dispatchCall = async (
 
     let response: rpcResponse | undefined;
     let route: QrpcResolvedRoute | undefined;
+    let routeResolved = false;
     let enteredBeforeCall = false;
     let rejectedByPolicy = false;
     let contextSnapshot: Readonly<any> | undefined;
@@ -171,6 +163,7 @@ export const dispatchCall = async (
         const resolver = qrpcServer.resolveRoute;
         if (resolver) {
             route = await resolver.call(qrpcServer, request);
+            routeResolved = true;
             if (!route.found) {
                 response = safeError(
                     QrpcErrorCode.SERVICE_NOT_FOUND,
@@ -248,6 +241,13 @@ export const dispatchCall = async (
                 beforeCallView = buildPolicyCall(call, contextSnapshot, kind, args);
             } catch (e) {
                 response = policyErrorResponse(e, 'resolveContext');
+                emitQrpcLog(options.logger, 'warn', 'Call context resolution failed.', {
+                    transport: call.transport,
+                    service: route?.service ?? 'unknown',
+                    method: route?.method ?? 'unknown',
+                    requestId: call.requestId,
+                    code: response.error?.code,
+                });
             }
         }
 
@@ -263,6 +263,13 @@ export const dispatchCall = async (
             } catch (e) {
                 rejectedByPolicy = true;
                 response = policyErrorResponse(e, 'beforeCall');
+                emitQrpcLog(options.logger, 'warn', 'Call authorization failed.', {
+                    transport: call.transport,
+                    service: call.service,
+                    method: call.method,
+                    requestId: call.requestId,
+                    code: response.error?.code,
+                });
             }
         }
 
@@ -320,23 +327,64 @@ export const dispatchCall = async (
             kind,
             args,
         );
-        try {
-            await runPolicyHook(
-                'afterCall',
-                afterCallTimeoutMs,
-                () => options.policy!.afterCall!(view, outcome),
-            );
-        } catch (e) {
-            // Observation failures must not alter the response.
+        const queued = enqueueAuditHook(
+            options.policy!,
+            maxAuditQueue,
+            async () => {
+                await options.policy!.afterCall!(view, outcome);
+            },
+        );
+        if (!queued.accepted) {
+            emitQrpcLog(options.logger, 'warn', 'Audit hook dropped because the queue is full.', {
+                transport: finalCall.transport,
+                service: finalCall.service,
+                method: finalCall.method,
+                requestId: finalCall.requestId,
+            });
+            emitMetric(options.metrics, {
+                name: QrpcMetricName.AUDIT_DROPPED_TOTAL,
+                type: 'counter',
+                value: 1,
+                labels: { transport: finalCall.transport },
+                timestamp: Date.now(),
+            });
+        } else {
+            try {
+                await runPolicyHook(
+                    'afterCall',
+                    afterCallTimeoutMs,
+                    () => queued.promise,
+                );
+            } catch (e) {
+                // Observation failures must not alter the response.
+                emitQrpcLog(options.logger, 'warn', 'Audit hook failed or timed out.', {
+                    transport: finalCall.transport,
+                    service: finalCall.service,
+                    method: finalCall.method,
+                    requestId: finalCall.requestId,
+                });
+                emitMetric(options.metrics, {
+                    name: QrpcMetricName.AUDIT_FAILURES_TOTAL,
+                    type: 'counter',
+                    value: 1,
+                    labels: { transport: finalCall.transport },
+                    timestamp: Date.now(),
+                });
+            }
         }
+    }
+
+    if (response.isErr && response.error) {
+        response.error = sanitizeErrorInfo(response.error);
     }
 
     // 7. Metrics: isolate sync/async sink failures from the response.
     if (options.metrics) {
+        const routeUsable = routeResolved && !!route?.found && !!route?.callable;
         const labels = {
             transport: finalCall.transport,
-            service: route?.found ? route.service : 'unknown',
-            method: route?.found ? route.method : 'unknown',
+            service: routeUsable ? route!.service : 'unknown',
+            method: routeUsable ? route!.method : 'unknown',
         };
         const now = Date.now();
         emitMetric(options.metrics, {
@@ -361,7 +409,9 @@ export const dispatchCall = async (
                 labels: {
                     ...labels,
                     code: String(response.error?.code ?? ''),
-                    origin: response.error?.origin ?? '',
+                    origin: ['local', 'remote', 'transport', 'protocol'].includes(response.error?.origin ?? '')
+                        ? response.error!.origin
+                        : 'unknown',
                 },
                 timestamp: now,
             });

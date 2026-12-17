@@ -5,7 +5,7 @@ export type { QrpcErrorInfo, QrpcErrorOptions, QrpcErrorOrigin } from './errors'
 export { QrpcTaskRegistry, QrpcTaskService, InMemoryTaskStore, SequentialTaskIdGenerator, QRPC_TASK_SERVICE, QrpcTaskUnknownError } from './tasks';
 export type { QrpcTaskBeginResult, QrpcTaskCancelResult, QrpcTaskDigest, QrpcTaskIdGenerator, QrpcTaskIdempotencyMatch, QrpcTaskRecord, QrpcTaskRegistryOptions, QrpcTaskReservation, QrpcTaskStatus, QrpcTaskStore, QrpcTaskUnknownResolution, QrpcTaskUpdateCondition, QrpcTaskView, QrpcScopedTaskBeginResult, QrpcScopedTaskBeginStatus, QrpcScopedTaskStore, } from './tasks';
 export { QrpcMetricsRegistry } from './metrics';
-export type { QrpcMetricEvent, QrpcMetrics, QrpcMetricType, QrpcMetricsSnapshot } from './metrics';
+export type { QrpcMetricEvent, QrpcMetrics, QrpcMetricsRegistryOptions, QrpcMetricType, QrpcMetricsSnapshot } from './metrics';
 export type { QrpcSendOptions } from './interfaces';
 export type { QrpcChannel, QrpcClientTransport, QrpcPushHandler, QrpcTransportType, QrpcMessage, QrpcCallMessage, QrpcResultMessage, rpcCallback, rpcLocal, rpcRequest, rpcResponse, } from './interfaces';
 export { FetchChannel } from './local-channel/fetch';

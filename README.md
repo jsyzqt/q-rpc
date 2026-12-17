@@ -268,6 +268,50 @@ await wsTransport.broadcastNotify('onDeviceEvent', [/* args */]);
 Client `expose` handles both calls and notifications; notifications do not send a
 result back, and the `methods` allowlist applies to both.
 
+## Call context and authorization policy
+
+By default the server accepts calls without per-request authorization (useful
+for local/trusted deployments). For protected deployments configure a
+`ServerPolicy` and `TaskPolicy` together. The server builds a trusted identity
+snapshot per request, runs `beforeCall` before any task lookup/replay, and never
+trusts client `meta.owner` or other client-supplied identity fields:
+
+```ts
+import { qRPCServer, QrpcWsServer, QrpcParser } from '@jsyzqt/q-rpc/server';
+
+type Identity = { tenantId: string; userId: string };
+const policy = {
+    resolveContext: (input: { req: any }) => sessions.requireActive(input.req),
+    async beforeCall(call: any) {
+        await permissions.requireMethod(call.context, call.service, call.method, call.args);
+    },
+    async afterCall(call: any, outcome: any) {
+        await audit.record(call.requestId, outcome);
+    },
+};
+const taskPolicy = {
+    getTaskScope: ({ context }: any) => `${context.tenantId}:${context.userId}`,
+    getTaskResourceId: ({ args }: any) => args[0], // server-side validated resource id
+    async authorizeTask(call: any, action: string, task: any) {
+        await permissions.requireTask(call.context, action, task);
+    },
+};
+
+const ws = new QrpcWsServer(registry, {
+    server: httpServer,
+    policy,
+    taskPolicy,
+    policyMode: 'required', // partial policy configuration fails at startup
+    policyTimeoutMs: 5000,
+});
+```
+
+HTTP uses the same policy through `HttpServerTransport` /
+`QrpcParser.rpc(..., { policy, taskPolicy, policyMode: 'required' })`.
+Custom dispatchers must provide `resolveRoute()` (or a route adapter) in
+protected mode. Policy failures are sanitized before returning to callers and
+structured logs can be wired with the `logger` option.
+
 ## Tasks and idempotency
 
 `QrpcTaskRegistry` provides at-least-once execution with idempotent replay. The
@@ -375,6 +419,23 @@ observe `cancelling` until confirmation. The scoped store keeps expired task
 tombstones for consistent `TASK_EXPIRED` responses while deleting result bodies
 and releasing idempotency entries independently.
 
+Example legacy-store migration (run only after draining/reconciling in-flight
+tasks; use a new index prefix/version for the scoped store):
+
+```ts
+// 1. Export old unscoped records and map them using trusted business data only.
+for (const legacy of legacyRecords) {
+    const trusted = await businessDb.lookupOwnership(legacy.taskId);
+    if (!trusted) continue; // leave for offline reconciliation, never auto-assign
+    const mapped = { ...legacy, service: trusted.service, method: trusted.method,
+                     resourceId: trusted.resourceId };
+    // 2. Write into the new scoped index with a versioned digest.
+    await scopedStore.begin(trusted.scope, mapped, await computeTaskDigest(mapped.args ?? []));
+}
+// 3. Only after verification, switch transports to policyMode: 'required' + taskPolicy.
+```
+
+
 ```ts
 import { getRpcCallContext } from '@jsyzqt/q-rpc/server';
 
@@ -388,16 +449,50 @@ const { requestId, taskId, signal, meta } = getRpcCallContext()!;
 ```ts
 import { QrpcMetricsRegistry } from '@jsyzqt/q-rpc/server';
 
-const metrics = new QrpcMetricsRegistry();
+const metrics = new QrpcMetricsRegistry({ maxSeries: 1000, maxSamplesPerSeries: 1000 });
 new QrpcWsServer(registry, { server: httpServer, metrics });
 
 console.log(metrics.snapshot());
 ```
 
 Events include `qrpc_call_total`, `qrpc_call_duration_ms`,
-`qrpc_call_errors_total`, `qrpc_connections_total` and `qrpc_connections`.
-Implement `QrpcMetrics` to forward them to Prometheus/OpenTelemetry;
+`qrpc_call_errors_total`, `qrpc_connections_total` and `qrpc_connections`, plus
+overload/notify/stream/audit/task-quota counters. Unknown or blocked routes are
+coalesced into fixed `unknown` labels; task/request ids are redacted and never
+become labels; excess label combinations are merged into an overflow bucket.
+`onMetric` sync/async failures are isolated from business results. Implement
+`QrpcMetrics` to forward them to Prometheus/OpenTelemetry;
 `QrpcWsServer.getStats()` and `WebSocketChannel.getStats()` expose live gauges.
+
+## Resource limits and observability
+
+`QrpcWsServer` supports bounded inbound queues, stream limits and safe logs:
+
+```ts
+new QrpcWsServer(registry, {
+    server: httpServer,
+    maxConcurrentCalls: 32,
+    maxProcessConcurrentCalls: 1024,
+    maxQueuedCalls: 64,
+    maxQueuedBytes: 4 * 1024 * 1024,
+    maxProcessQueuedCalls: 512,
+    maxProcessQueuedBytes: 16 * 1024 * 1024,
+    maxStreamsPerConnection: 16,
+    maxProcessStreams: 256,
+    maxStreamBufferedBytes: 1024 * 1024,
+    streamIdleTimeoutMs: 30000,
+    logger: event => console.warn(event.level, event.message, event.fields),
+});
+```
+
+Over-limit calls return `OVERLOADED`; over-limit notifications are dropped and
+counted (`qrpc_notify_rejected_total`); streams are ended/released on buffer or
+idle overflow. Task registries bound records, total/single result bytes and
+waiters (`maxTaskRecords`, `maxTotalResultBytes`, `maxSingleResultBytes`,
+`maxWaiters`). Audit hooks use a bounded queue (`maxAuditQueue`) with timeout;
+audit failures/drops are counted and logged without re-executing operations.
+Responses and logger events redact tokens, cookies, authorization headers,
+stacks and binary bodies.
 
 ## Errors
 
@@ -446,5 +541,6 @@ the structured error body, so clients keep the full error details.
 
 ```bash
 npm run build   # tsc -> dist
-npm test        # src/test/{rpc,ws,transport}.test.ts
+npm test        # typecheck + all src/test/*.test.ts suites
+npm pack        # verify packaged ESM/CJS/browser entry points
 ```

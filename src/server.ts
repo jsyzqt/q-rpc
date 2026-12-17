@@ -42,11 +42,12 @@ export type {
     rpcResponse,
 } from './interfaces';
 
-export { validatePolicyOptions } from './policy';
+export { validatePolicyOptions, getPolicyAuditQueueStats } from './policy';
 export type {
     Awaitable,
     Call,
     Outcome,
+    QrpcAuditQueueStats,
     QrpcDirectPolicyInput,
     QrpcHttpPolicyInput,
     QrpcPolicyMode,
@@ -57,6 +58,9 @@ export type {
     TaskPolicy,
     TaskRef,
 } from './policy';
+export { emitQrpcLog, sanitizeValue, redactText } from './utils/redaction';
+export type { QrpcLogEvent, QrpcLogger } from './utils/redaction';
+export { computeTaskDigest, canonicalizeTaskArgs, taskDigestsEqual, TASK_DIGEST_VERSION } from './utils/taskDigest';
 
 export { createServerTransport } from './transport-server';
 export type {

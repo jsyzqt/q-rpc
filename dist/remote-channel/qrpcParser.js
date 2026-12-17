@@ -121,6 +121,8 @@ const runMethods = async (qrpcServer, req, res, rpcReq, dispatchOptions) => {
         policyMode: dispatchOptions === null || dispatchOptions === void 0 ? void 0 : dispatchOptions.policyMode,
         policyTimeoutMs: dispatchOptions === null || dispatchOptions === void 0 ? void 0 : dispatchOptions.policyTimeoutMs,
         afterCallTimeoutMs: dispatchOptions === null || dispatchOptions === void 0 ? void 0 : dispatchOptions.afterCallTimeoutMs,
+        maxAuditQueue: dispatchOptions === null || dispatchOptions === void 0 ? void 0 : dispatchOptions.maxAuditQueue,
+        logger: dispatchOptions === null || dispatchOptions === void 0 ? void 0 : dispatchOptions.logger,
         policyInput,
     });
     await respond(res, response);

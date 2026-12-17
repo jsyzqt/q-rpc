@@ -1,5 +1,6 @@
 import type { QrpcCallContext, QrpcCallKind, QrpcDispatcher, rpcRequest } from './interfaces';
 import type { QrpcTaskRecord } from './tasks';
+import type { QrpcLogger } from './utils/redaction';
 import { QrpcError, QrpcErrorCode } from './errors';
 
 export type Awaitable<T> = T | Promise<T>;
@@ -54,6 +55,10 @@ export interface QrpcPolicyOptions<T = any, TransportInput = any> {
     policyTimeoutMs?: number;
     /** Timeout for afterCall in ms. Default 1000; 0 disables. */
     afterCallTimeoutMs?: number;
+    /** Maximum queued audit/afterCall hooks. Default 256; 0 disables the bound. */
+    maxAuditQueue?: number;
+    /** Optional structured logger; events are sanitized before emission. */
+    logger?: QrpcLogger;
 }
 
 export interface QrpcHttpPolicyInput {
@@ -84,10 +89,107 @@ export interface QrpcPolicyValidationResult {
     readonly enabled: boolean;
     readonly timeoutMs: number;
     readonly afterCallTimeoutMs: number;
+    readonly maxAuditQueue: number;
 }
 
 export const DEFAULT_POLICY_TIMEOUT_MS = 10000;
 export const DEFAULT_AFTER_CALL_TIMEOUT_MS = 1000;
+export const DEFAULT_MAX_AUDIT_QUEUE = 256;
+
+export interface QrpcAuditQueueStats {
+    readonly active: number;
+    readonly queued: number;
+    readonly dropped: number;
+    readonly failures: number;
+    readonly completed: number;
+}
+
+class BoundedAuditQueue {
+    private readonly queue: Array<{
+        task: () => Promise<void>;
+        resolve: () => void;
+        reject: (reason?: any) => void;
+    }> = [];
+    private active = 0;
+    public dropped = 0;
+    public failures = 0;
+    public completed = 0;
+
+    constructor(private readonly maxQueue: number) { }
+
+    public enqueue(task: () => Promise<void>): { accepted: boolean; promise: Promise<void> } {
+        if (this.maxQueue > 0 && this.queue.length >= this.maxQueue) {
+            this.dropped++;
+            return { accepted: false, promise: Promise.resolve() };
+        }
+        let resolve!: () => void;
+        let reject!: (reason?: any) => void;
+        const promise = new Promise<void>((res, rej) => {
+            resolve = res;
+            reject = rej;
+        });
+        this.queue.push({ task, resolve, reject });
+        this.drain();
+        return { accepted: true, promise };
+    }
+
+    public getStats(): QrpcAuditQueueStats {
+        return {
+            active: this.active,
+            queued: this.queue.length,
+            dropped: this.dropped,
+            failures: this.failures,
+            completed: this.completed,
+        };
+    }
+
+    private drain(): void {
+        if (this.active > 0) {
+            return;
+        }
+        const next = this.queue.shift();
+        if (!next) {
+            return;
+        }
+        this.active = 1;
+        Promise.resolve()
+            .then(() => next.task())
+            .then(
+                () => {
+                    this.completed++;
+                    next.resolve();
+                },
+                error => {
+                    this.failures++;
+                    next.reject(error);
+                },
+            )
+            .finally(() => {
+                this.active = 0;
+                this.drain();
+            });
+    }
+}
+
+const auditQueues = new WeakMap<object, BoundedAuditQueue>();
+
+/** Enqueue an observation hook into the policy's bounded audit queue. */
+export const enqueueAuditHook = (
+    policy: object,
+    maxAuditQueue: number,
+    task: () => Promise<void>,
+): { accepted: boolean; promise: Promise<void> } => {
+    let queue = auditQueues.get(policy);
+    if (!queue || (queue as any).maxQueue !== maxAuditQueue) {
+        queue = new BoundedAuditQueue(maxAuditQueue);
+        auditQueues.set(policy, queue);
+    }
+    return queue.enqueue(task);
+};
+
+export const getPolicyAuditQueueStats = (policy: object): QrpcAuditQueueStats | undefined => {
+    return auditQueues.get(policy)?.getStats();
+};
 
 const assertFunction = (value: any, name: string): void => {
     if (typeof value !== 'function') {
@@ -144,6 +246,9 @@ export const validatePolicyOptions = (
         if (policy.mapLegacyUser !== undefined) {
             assertFunction(policy.mapLegacyUser, 'policy.mapLegacyUser');
         }
+        if (options.logger !== undefined) {
+            assertFunction(options.logger, 'logger');
+        }
 
         const taskPolicy = options.taskPolicy!;
         assertFunction(taskPolicy.getTaskScope, 'taskPolicy.getTaskScope');
@@ -164,6 +269,11 @@ export const validatePolicyOptions = (
             options.afterCallTimeoutMs,
             'afterCallTimeoutMs',
             DEFAULT_AFTER_CALL_TIMEOUT_MS,
+        ),
+        maxAuditQueue: validateDuration(
+            options.maxAuditQueue,
+            'maxAuditQueue',
+            DEFAULT_MAX_AUDIT_QUEUE,
         ),
     };
 };

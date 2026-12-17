@@ -1073,6 +1073,80 @@ var resultDeadlineOf = (record) => {
 var idempotencyDeadlineOf = (record) => {
   return record.idempotencyExpiresAt ?? record.expiresAt;
 };
+var estimateTaskResultBytes = (value, seen, depth = 0) => {
+  if (value === void 0) {
+    return 4;
+  }
+  if (value === null) {
+    return 4;
+  }
+  const type = typeof value;
+  if (type === "string") {
+    if (typeof TextEncoder !== "undefined") {
+      return new TextEncoder().encode(value).length;
+    }
+    return value.length * 2;
+  }
+  if (type === "number") {
+    return 8;
+  }
+  if (type === "boolean") {
+    return 5;
+  }
+  if (type === "bigint") {
+    return value.toString().length + 2;
+  }
+  if (type !== "object") {
+    return 8;
+  }
+  if (typeof ArrayBuffer !== "undefined" && value instanceof ArrayBuffer) {
+    return value.byteLength;
+  }
+  if (typeof ArrayBuffer !== "undefined" && ArrayBuffer.isView(value)) {
+    return value.byteLength;
+  }
+  if (typeof Blob !== "undefined" && value instanceof Blob) {
+    return value.size;
+  }
+  if (depth > 20) {
+    return 32;
+  }
+  const active = seen ?? /* @__PURE__ */ new WeakSet();
+  if (active.has(value)) {
+    return 8;
+  }
+  active.add(value);
+  try {
+    if (Array.isArray(value)) {
+      let total2 = 2;
+      for (const item of value) {
+        total2 += estimateTaskResultBytes(item, active, depth + 1) + 1;
+      }
+      return total2;
+    }
+    if (value instanceof Map) {
+      let total2 = 2;
+      for (const [key, item] of value.entries()) {
+        total2 += estimateTaskResultBytes(key, active, depth + 1) + estimateTaskResultBytes(item, active, depth + 1) + 2;
+      }
+      return total2;
+    }
+    if (value instanceof Set) {
+      let total2 = 2;
+      for (const item of value.values()) {
+        total2 += estimateTaskResultBytes(item, active, depth + 1) + 1;
+      }
+      return total2;
+    }
+    let total = 2;
+    for (const key of Object.keys(value)) {
+      total += key.length + estimateTaskResultBytes(value[key], active, depth + 1) + 3;
+    }
+    return total;
+  } finally {
+    active.delete(value);
+  }
+};
 var hasScopedStoreMethods = (value) => {
   return !!value && typeof value.begin === "function" && typeof value.get === "function" && typeof value.update === "function" && typeof value.findByIdempotency === "function" && typeof value.deleteResult === "function" && typeof value.releaseIdempotency === "function";
 };
@@ -1251,6 +1325,30 @@ var InMemoryTaskStore = class {
   releaseIdempotency(scope, service, method, idempotencyKey) {
     const key = encodeTuple([scope, service, method, idempotencyKey]);
     this.scopedIdempotency.delete(key);
+  }
+  stats() {
+    const now = this.clock();
+    let records = 0;
+    let resultBytes = 0;
+    for (const scopeTasks of this.scopedTasks.values()) {
+      for (const record of scopeTasks.values()) {
+        const resultDeadline = resultDeadlineOf(record);
+        const idemDeadline = idempotencyDeadlineOf(record);
+        const resultExpired = resultDeadline !== void 0 && resultDeadline <= now;
+        const idempotencyExpired = idemDeadline !== void 0 && idemDeadline <= now;
+        if (!(resultExpired && idempotencyExpired)) {
+          records++;
+        }
+        if (!resultExpired) {
+          if (record.result !== void 0) {
+            resultBytes += estimateTaskResultBytes(record.result);
+          } else if (record.error !== void 0) {
+            resultBytes += estimateTaskResultBytes(record.error);
+          }
+        }
+      }
+    }
+    return { records, resultBytes };
   }
   purgeExpired(now = this.clock()) {
     for (const record of this.tasks.values()) {
@@ -1473,6 +1571,9 @@ var toTaskView = (record) => {
 };
 var QrpcTaskRegistry = class {
   constructor(options = {}) {
+    this.pendingTaskCreates = 0;
+    this.pendingResultBytes = 0;
+    this.activeWaiters = 0;
     this.inflight = /* @__PURE__ */ new Map();
     this.clock = options.clock ?? (() => Date.now());
     const defaultStore = new InMemoryTaskStore(this.clock);
@@ -1501,6 +1602,27 @@ var QrpcTaskRegistry = class {
     this.idempotencyRetentionMs = idempotencyRetentionMs;
     this.defaultWaitTimeoutMs = options.defaultWaitTimeoutMs ?? 3e4;
     this.pollIntervalMs = options.pollIntervalMs ?? 25;
+    this.maxTaskRecords = options.maxTaskRecords ?? 1e4;
+    this.maxTotalResultBytes = options.maxTotalResultBytes ?? 50 * 1024 * 1024;
+    this.maxSingleResultBytes = options.maxSingleResultBytes ?? 5 * 1024 * 1024;
+    this.maxWaiters = options.maxWaiters ?? 1024;
+    for (const [name, value] of [
+      ["maxTaskRecords", this.maxTaskRecords],
+      ["maxTotalResultBytes", this.maxTotalResultBytes],
+      ["maxSingleResultBytes", this.maxSingleResultBytes],
+      ["maxWaiters", this.maxWaiters]
+    ]) {
+      if (!Number.isFinite(value) || value < 0) {
+        throw new Error(`${name} must be a non-negative finite number.`);
+      }
+    }
+  }
+  quotaError(message) {
+    return new QrpcError({
+      code: QrpcErrorCode.OVERLOADED,
+      message,
+      origin: "remote"
+    });
   }
   now() {
     return this.clock();
@@ -1620,6 +1742,16 @@ var QrpcTaskRegistry = class {
       if (entry.managedCancel || entry.timeoutRequested) {
         const finalStatus = classifyExecutorResponse(response);
         if (finalStatus === "succeeded") {
+          const bytes = estimateTaskResultBytes(response.remoteReturned);
+          if (this.maxSingleResultBytes > 0 && bytes > this.maxSingleResultBytes) {
+            const error = {
+              code: QrpcErrorCode.OVERLOADED,
+              message: "Task result exceeds single-result size limit.",
+              origin: "remote"
+            };
+            await this.finish(record.taskId, "failed", { error });
+            return { isErr: true, error };
+          }
           await this.finish(record.taskId, "succeeded", { result: response.remoteReturned });
         } else if (finalStatus === "cancelled") {
           await this.finish(record.taskId, "cancelled", { error: response.error ?? cancelledError() });
@@ -1638,6 +1770,16 @@ var QrpcTaskRegistry = class {
       if (response.isErr) {
         await this.finish(record.taskId, "failed", { error: response.error });
       } else {
+        const bytes = estimateTaskResultBytes(response.remoteReturned);
+        if (this.maxSingleResultBytes > 0 && bytes > this.maxSingleResultBytes) {
+          const error = {
+            code: QrpcErrorCode.OVERLOADED,
+            message: "Task result exceeds single-result size limit.",
+            origin: "remote"
+          };
+          await this.finish(record.taskId, "failed", { error });
+          return { isErr: true, error };
+        }
         await this.finish(record.taskId, "succeeded", { result: response.remoteReturned });
       }
       return response;
@@ -1769,10 +1911,20 @@ var QrpcTaskRegistry = class {
       digest
     };
     await authorizeTaskForCall(call, runtime, "create", taskRefFromRecord(record, scope));
-    let begun = await scoped.begin(scope, record, digest);
-    if (begun.status !== "created" && begun.record && idempotencyKey !== void 0 && this.isIdempotencyExpired(begun.record)) {
-      await scoped.releaseIdempotency(scope, callService, callMethod, idempotencyKey);
+    const taskStats = scoped.stats?.();
+    if (this.maxTaskRecords > 0 && (taskStats?.records ?? 0) + this.pendingTaskCreates >= this.maxTaskRecords) {
+      throw this.quotaError("Task capacity exceeded.");
+    }
+    this.pendingTaskCreates++;
+    let begun;
+    try {
       begun = await scoped.begin(scope, record, digest);
+      if (begun.status !== "created" && begun.record && idempotencyKey !== void 0 && this.isIdempotencyExpired(begun.record)) {
+        await scoped.releaseIdempotency(scope, callService, callMethod, idempotencyKey);
+        begun = await scoped.begin(scope, record, digest);
+      }
+    } finally {
+      this.pendingTaskCreates--;
     }
     if (begun.status !== "created") {
       const existing = begun.record;
@@ -1834,7 +1986,25 @@ var QrpcTaskRegistry = class {
       const response = await executor();
       const finalStatus = classifyExecutorResponse(response);
       if (finalStatus === "succeeded") {
-        await this.finalizeScoped(scope, created.taskId, "succeeded", { result: response.remoteReturned });
+        const resultBytes = estimateTaskResultBytes(response.remoteReturned);
+        const resultStats = scoped.stats?.();
+        const withinSingle = this.maxSingleResultBytes === 0 || resultBytes <= this.maxSingleResultBytes;
+        const withinTotal = this.maxTotalResultBytes === 0 || (resultStats?.resultBytes ?? 0) + this.pendingResultBytes + resultBytes <= this.maxTotalResultBytes;
+        if (!withinSingle || !withinTotal) {
+          const error = {
+            code: QrpcErrorCode.OVERLOADED,
+            message: !withinSingle ? "Task result exceeds single-result size limit." : "Task result exceeds total-result size limit.",
+            origin: "remote"
+          };
+          await this.finalizeScoped(scope, created.taskId, "failed", { error });
+          return { isErr: true, error };
+        }
+        this.pendingResultBytes += resultBytes;
+        try {
+          await this.finalizeScoped(scope, created.taskId, "succeeded", { result: response.remoteReturned });
+        } finally {
+          this.pendingResultBytes -= resultBytes;
+        }
       } else if (finalStatus === "cancelled") {
         await this.finalizeScoped(scope, created.taskId, "cancelled", { error: response.error ?? cancelledError() });
       } else if (finalStatus === "unknown") {
@@ -2267,29 +2437,37 @@ var QrpcTaskRegistry = class {
     return await this.store.get(taskId);
   }
   async wait(taskId, timeoutMs, owner) {
-    const waitMs = timeoutMs ?? this.defaultWaitTimeoutMs;
-    const deadline = this.now() + waitMs;
-    while (true) {
-      const record = await this.store.get(taskId);
-      if (!record) {
-        throw taskNotFound(taskId);
+    if (this.maxWaiters > 0 && this.activeWaiters >= this.maxWaiters) {
+      throw this.quotaError("Too many task waiters.");
+    }
+    this.activeWaiters++;
+    try {
+      const waitMs = timeoutMs ?? this.defaultWaitTimeoutMs;
+      const deadline = this.now() + waitMs;
+      while (true) {
+        const record = await this.store.get(taskId);
+        if (!record) {
+          throw taskNotFound(taskId);
+        }
+        this.checkOwner(record, owner);
+        const deadlineAt = resultDeadlineOf(record);
+        if (deadlineAt !== void 0 && deadlineAt <= this.now()) {
+          return { ...record, status: "expired" };
+        }
+        if (isTerminal(record.status)) {
+          return record;
+        }
+        if (this.now() >= deadline) {
+          throw new QrpcError({
+            code: QrpcErrorCode.TIMEOUT,
+            message: `Task '${taskId}' wait timeout after ${waitMs}ms.`,
+            origin: "remote"
+          });
+        }
+        await delay(this.pollIntervalMs);
       }
-      this.checkOwner(record, owner);
-      const deadlineAt = resultDeadlineOf(record);
-      if (deadlineAt !== void 0 && deadlineAt <= this.now()) {
-        return { ...record, status: "expired" };
-      }
-      if (isTerminal(record.status)) {
-        return record;
-      }
-      if (this.now() >= deadline) {
-        throw new QrpcError({
-          code: QrpcErrorCode.TIMEOUT,
-          message: `Task '${taskId}' wait timeout after ${waitMs}ms.`,
-          origin: "remote"
-        });
-      }
-      await delay(this.pollIntervalMs);
+    } finally {
+      this.activeWaiters--;
     }
   }
   async waitScoped(scope, taskId, timeoutMs, signal) {
@@ -2301,34 +2479,42 @@ var QrpcTaskRegistry = class {
         origin: "remote"
       });
     }
-    const waitMs = timeoutMs ?? this.defaultWaitTimeoutMs;
-    const deadline = this.now() + waitMs;
-    while (true) {
-      if (signal?.aborted) {
-        throw new QrpcError({
-          code: QrpcErrorCode.CANCELLED,
-          message: "Wait cancelled.",
-          origin: "remote"
-        });
+    if (this.maxWaiters > 0 && this.activeWaiters >= this.maxWaiters) {
+      throw this.quotaError("Too many task waiters.");
+    }
+    this.activeWaiters++;
+    try {
+      const waitMs = timeoutMs ?? this.defaultWaitTimeoutMs;
+      const deadline = this.now() + waitMs;
+      while (true) {
+        if (signal?.aborted) {
+          throw new QrpcError({
+            code: QrpcErrorCode.CANCELLED,
+            message: "Wait cancelled.",
+            origin: "remote"
+          });
+        }
+        const record = await scoped.get(scope, taskId);
+        if (!record) {
+          throw taskNotFound(taskId);
+        }
+        if (this.isTaskExpired(record)) {
+          return { ...record, status: "expired" };
+        }
+        if (isTerminal(record.status)) {
+          return record;
+        }
+        if (this.now() >= deadline) {
+          throw new QrpcError({
+            code: QrpcErrorCode.TIMEOUT,
+            message: `Task '${taskId}' wait timeout after ${waitMs}ms.`,
+            origin: "remote"
+          });
+        }
+        await delay(this.pollIntervalMs);
       }
-      const record = await scoped.get(scope, taskId);
-      if (!record) {
-        throw taskNotFound(taskId);
-      }
-      if (this.isTaskExpired(record)) {
-        return { ...record, status: "expired" };
-      }
-      if (isTerminal(record.status)) {
-        return record;
-      }
-      if (this.now() >= deadline) {
-        throw new QrpcError({
-          code: QrpcErrorCode.TIMEOUT,
-          message: `Task '${taskId}' wait timeout after ${waitMs}ms.`,
-          origin: "remote"
-        });
-      }
-      await delay(this.pollIntervalMs);
+    } finally {
+      this.activeWaiters--;
     }
   }
   checkOwner(record, owner) {
@@ -2710,6 +2896,33 @@ var QrpcClientFactory = class {
 };
 
 // src/metrics.ts
+var MAX_LABEL_LENGTH = 128;
+var TASK_ID_LABEL = /(task[-_]?id|request[-_]?id)/i;
+var SAFE_LABEL_KEY = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
+var normalizeLabelValue = (value) => {
+  const text = String(value ?? "");
+  if (text.length <= MAX_LABEL_LENGTH) {
+    return text;
+  }
+  return `${text.slice(0, MAX_LABEL_LENGTH)}\u2026`;
+};
+var normalizeLabels = (labels) => {
+  if (!labels) {
+    return void 0;
+  }
+  const out = {};
+  for (const key of Object.keys(labels).sort()) {
+    if (!SAFE_LABEL_KEY.test(key)) {
+      continue;
+    }
+    if (TASK_ID_LABEL.test(key)) {
+      out[key] = "redacted";
+      continue;
+    }
+    out[key] = normalizeLabelValue(labels[key]);
+  }
+  return Object.keys(out).length > 0 ? out : void 0;
+};
 var metricKey = (name, labels) => {
   if (!labels) {
     return name;
@@ -2725,13 +2938,31 @@ var percentile = (sorted, p) => {
   return sorted[index];
 };
 var QrpcMetricsRegistry = class {
-  constructor() {
+  constructor(options = {}) {
     this.counters = /* @__PURE__ */ new Map();
     this.gauges = /* @__PURE__ */ new Map();
     this.histogramValues = /* @__PURE__ */ new Map();
+    this.seriesKeys = /* @__PURE__ */ new Set();
+    this.maxSeries = options.maxSeries ?? 1e3;
+    this.maxSamplesPerSeries = options.maxSamplesPerSeries ?? 1e3;
+  }
+  resolveKey(name, labels) {
+    const normalized = normalizeLabels(labels);
+    const key = metricKey(name, normalized);
+    if (this.seriesKeys.has(key) || this.maxSeries <= 0) {
+      return key;
+    }
+    if (this.seriesKeys.size >= this.maxSeries) {
+      return metricKey(name, { overflow: "true" });
+    }
+    this.seriesKeys.add(key);
+    return key;
   }
   onMetric(event) {
-    const key = metricKey(event.name, event.labels);
+    if (!event || !Number.isFinite(event.value)) {
+      return;
+    }
+    const key = this.resolveKey(event.name, event.labels);
     switch (event.type) {
       case "counter":
         this.counters.set(key, (this.counters.get(key) ?? 0) + event.value);
@@ -2742,8 +2973,9 @@ var QrpcMetricsRegistry = class {
       case "histogram": {
         const values = this.histogramValues.get(key) ?? [];
         values.push(event.value);
-        if (values.length > 1e4) {
-          values.shift();
+        const limit = Math.max(1, this.maxSamplesPerSeries);
+        if (values.length > limit) {
+          values.splice(0, values.length - limit);
         }
         this.histogramValues.set(key, values);
         return;
