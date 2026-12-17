@@ -6,6 +6,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { qRPCServer, getRpcCallContext } from '../remote';
 import { QrpcServiceRegistry } from '../registry';
 import {
+    InMemoryTaskStore,
     QrpcTaskCancelResult,
     QrpcTaskRecord,
     QrpcTaskRegistry,
@@ -771,6 +772,134 @@ const main = async () => {
         const legacyThirdReplay = await call('work', ['legacy'], 'svc', { idempotencyKey: 'legacy-ttl' });
         assert.strictEqual(legacyThirdReplay.taskId, legacyThird.taskId, 'legacy third replay reuses task id');
         assert.strictEqual(service.workCalls.legacy, 3, 'legacy third replay does not execute');
+    }
+
+    // 9. Explicitly deleting an old legacy task must not remove the index owned
+    // by a newer task that reused the same idempotency key.
+    {
+        let now = 0;
+        const service = new ControlService();
+        const server = new qRPCServer<any>(service);
+        const store = new InMemoryTaskStore(() => now);
+        const tasks = new QrpcTaskRegistry({
+            store,
+            clock: () => now,
+            taskTtlMs: 10,
+            defaultWaitTimeoutMs: 10,
+            pollIntervalMs: 1,
+        });
+        const invoke = (id: string) => dispatchCall(server, makeRequest('work', ['delete-value'], 'svc', id), {
+            taskRegistry: tasks,
+            idempotencyKey: 'delete-key',
+        });
+        const a = await invoke('delete-a');
+        assert.strictEqual(a.isErr, false, 'legacy A succeeds');
+        assert.strictEqual(service.workCalls['delete-value'], 1, 'legacy A executed once');
+        now = 11;
+        const b = await invoke('delete-b');
+        assert.strictEqual(b.isErr, false, 'legacy B succeeds after A expiry');
+        assert.notStrictEqual(b.taskId, a.taskId, 'legacy B gets a new task id');
+        assert.strictEqual(service.workCalls['delete-value'], 2, 'legacy B executed once');
+
+        store.delete(a.taskId!);
+        now = 12;
+        const replay = await invoke('delete-replay');
+        assert.strictEqual(replay.isErr, false, 'legacy replay after explicit old delete succeeds');
+        assert.strictEqual(replay.taskId, b.taskId, 'explicit old delete does not remove B index');
+        assert.strictEqual(service.workCalls['delete-value'], 2, 'explicit old delete does not duplicate execution');
+
+        store.delete(a.taskId!);
+        const replayAgain = await invoke('delete-replay-2');
+        assert.strictEqual(replayAgain.taskId, b.taskId, 'repeated old delete has no side effect');
+        assert.strictEqual(service.workCalls['delete-value'], 2, 'repeated old delete does not duplicate execution');
+
+        store.delete(b.taskId!);
+        const c = await invoke('delete-c');
+        assert.strictEqual(c.isErr, false, 'delete of current task releases its own index');
+        assert.notStrictEqual(c.taskId, b.taskId, 'current delete allows a new lifecycle');
+        assert.strictEqual(service.workCalls['delete-value'], 3, 'new lifecycle executes once');
+    }
+
+    // 10. Repeated multi-lifecycle reuse: 50 cycles x 10 concurrent identical
+    // requests in both scoped and legacy modes.
+    {
+        const sessions = makeSessions();
+        let now = 10000;
+        const service = new ControlService();
+        const setup = createSetup(service, sessions, {}, {
+            clock: () => now,
+            resultRetentionMs: 5,
+            idempotencyRetentionMs: 10,
+            pollIntervalMs: 1,
+            defaultWaitTimeoutMs: 100,
+        });
+        let lastTaskId: string | undefined;
+        for (let cycle = 1; cycle <= 50; cycle++) {
+            if (cycle > 1) {
+                now += 20;
+            }
+            const responses = await Promise.all(
+                Array.from({ length: 10 }, (_, index) => setup.invokeBusiness(
+                    'alice',
+                    'work',
+                    ['scoped-cycle'],
+                    { idempotencyKey: 'scoped-cycle-key', id: `scoped-${cycle}-${index}` },
+                )),
+            );
+            assert.ok(responses.every(r => r.isErr === false), `scoped cycle ${cycle} all succeed`);
+            assert.ok(responses.every(r => r.remoteReturned === 'scoped-cycle'), `scoped cycle ${cycle} result`);
+            const ids = new Set(responses.map(r => r.taskId));
+            assert.strictEqual(ids.size, 1, `scoped cycle ${cycle} one task id`);
+            const taskId = responses[0].taskId!;
+            if (lastTaskId !== undefined) {
+                assert.notStrictEqual(taskId, lastTaskId, `scoped cycle ${cycle} starts new lifecycle`);
+            }
+            lastTaskId = taskId;
+            assert.strictEqual(service.workCalls['scoped-cycle'], cycle, `scoped cycle ${cycle} executed once`);
+            const replay = await setup.invokeBusiness(
+                'alice', 'work', ['scoped-cycle'], { idempotencyKey: 'scoped-cycle-key' },
+            );
+            assert.strictEqual(replay.taskId, taskId, `scoped cycle ${cycle} replay same task`);
+            assert.strictEqual(service.workCalls['scoped-cycle'], cycle, `scoped cycle ${cycle} replay no execute`);
+        }
+    }
+    {
+        let now = 20000;
+        const service = new ControlService();
+        const server = new qRPCServer<any>(service);
+        const tasks = new QrpcTaskRegistry({
+            clock: () => now,
+            resultRetentionMs: 5,
+            idempotencyRetentionMs: 10,
+            pollIntervalMs: 1,
+            defaultWaitTimeoutMs: 100,
+        });
+        const invoke = (id: string) => dispatchCall(server, makeRequest('work', ['legacy-cycle'], 'svc', id), {
+            taskRegistry: tasks,
+            idempotencyKey: 'legacy-cycle-key',
+        });
+        let lastTaskId: string | undefined;
+        for (let cycle = 1; cycle <= 50; cycle++) {
+            if (cycle > 1) {
+                now += 20;
+            }
+            const responses = await Promise.all(
+                Array.from({ length: 10 }, (_, index) => invoke(`legacy-${cycle}-${index}`)),
+            );
+            assert.ok(responses.every(r => r.isErr === false), `legacy cycle ${cycle} all succeed`);
+            assert.ok(responses.every(r => r.remoteReturned === 'legacy-cycle'), `legacy cycle ${cycle} result`);
+            const ids = new Set(responses.map(r => r.taskId));
+            assert.strictEqual(ids.size, 1, `legacy cycle ${cycle} one task id`);
+            const taskId = responses[0].taskId!;
+            if (lastTaskId !== undefined) {
+                assert.notStrictEqual(taskId, lastTaskId, `legacy cycle ${cycle} starts new lifecycle`);
+            }
+            lastTaskId = taskId;
+            assert.strictEqual(service.workCalls['legacy-cycle'], cycle, `legacy cycle ${cycle} executed once`);
+            const replay = await invoke(`legacy-replay-${cycle}`);
+            assert.strictEqual(replay.taskId, taskId, `legacy cycle ${cycle} replay same task`);
+            assert.strictEqual(service.workCalls['legacy-cycle'], cycle, `legacy cycle ${cycle} replay no execute`);
+        }
     }
 
     console.log('all task lifecycle tests passed');

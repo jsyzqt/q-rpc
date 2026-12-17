@@ -14,7 +14,11 @@ Works in modern browsers and Node 18+ (relies on the global Fetch API,
 npm install @jsyzqt/q-rpc
 ```
 
-Both CommonJS (`require`) and ESM (`import`) builds are provided.
+Both CommonJS (`require`) and ESM (`import`) builds are provided. In Node.js,
+the ESM root and `/server` entries re-export the same CJS runtime instance, so
+mixing ESM/CJS entry points in one process shares AsyncLocalStorage, context
+symbols and `QrpcError` classes. Browser `/client` and `/protocol` remain
+independently bundled.
 
 ## Entry points
 
@@ -375,7 +379,12 @@ const task = await client.tasks().getByIdempotencyKey('math', 'calibrate', 'cali
 - In protected mode `QrpcScopedTaskStore` stores tasks under `[scope, taskId]`
   and idempotency entries under `[scope, service, method, key]`; `begin` is
   atomic and updates use optimistic version/status checks. Cross-scope records
-  are reported as `TASK_NOT_FOUND`.
+  are reported as `TASK_NOT_FOUND`. Idempotency cleanup must be conditional:
+  pass `expectedTaskId` to `releaseIdempotency` and atomically delete the index
+  only when it still points to that task; external stores should implement the
+  same compare-and-delete semantics. `InMemoryTaskStore.delete(oldTaskId)` also
+  checks ownership so deleting a stale legacy task cannot remove a newer
+  lifecycle's reused key.
 - The built-in task service returns a sanitized `QrpcTaskView`; internal
   scope, digest, version, owner and unfiltered `meta` fields are not returned.
 - Querying by idempotency key with one argument is supported for compatibility.

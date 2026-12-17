@@ -3,6 +3,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.dispatchRequest = exports.dispatchCall = exports.rpcErrorResponse = void 0;
 const errors_1 = require("../errors");
 const context_1 = require("../context");
+const remote_1 = require("../remote");
 const tasks_1 = require("../tasks");
 const metrics_1 = require("../metrics");
 const serializationError_1 = require("../utils/serializationError");
@@ -75,6 +76,9 @@ const dispatchCall = async (qrpcServer, request, options = {}) => {
         return safeError(errors_1.QrpcErrorCode.INTERNAL_ERROR, 'Invalid policy configuration.');
     }
     const policyEnabled = policyValidation.enabled;
+    if (policyEnabled && !(0, remote_1.hasRpcContextStorage)()) {
+        return safeError(errors_1.QrpcErrorCode.INTERNAL_ERROR, 'Protected mode requires async call context storage.');
+    }
     const policyTimeoutMs = policyValidation.timeoutMs;
     const afterCallTimeoutMs = policyValidation.afterCallTimeoutMs;
     const maxAuditQueue = policyValidation.maxAuditQueue;

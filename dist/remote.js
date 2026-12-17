@@ -1,6 +1,6 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.qRPCServer = exports.getRpcCallContext = exports.getRpcContext = void 0;
+exports.qRPCServer = exports.hasRpcContextStorage = exports.getRpcCallContext = exports.getRpcContext = void 0;
 const context_1 = require("./context");
 const errors_1 = require("./errors");
 const serializationError_1 = require("./utils/serializationError");
@@ -36,6 +36,9 @@ exports.getRpcContext = getRpcContext;
  */
 const getRpcCallContext = () => { var _a; return (_a = rpcContextStorage === null || rpcContextStorage === void 0 ? void 0 : rpcContextStorage.getStore()) === null || _a === void 0 ? void 0 : _a.call; };
 exports.getRpcCallContext = getRpcCallContext;
+/** True when AsyncLocalStorage-backed per-call context storage is available. */
+const hasRpcContextStorage = () => !!rpcContextStorage;
+exports.hasRpcContextStorage = hasRpcContextStorage;
 // type VariableCheckListType = {
 //     name: string,
 //     type: 'string' | 'number' | 'array',

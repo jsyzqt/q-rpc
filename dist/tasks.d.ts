@@ -101,7 +101,12 @@ export interface QrpcScopedTaskStore {
     findByIdempotency(scope: string, service: string, method: string, idempotencyKey: string): Promise<QrpcTaskIdempotencyMatch | undefined> | QrpcTaskIdempotencyMatch | undefined;
     findByIdempotencyByKey?(scope: string, idempotencyKey: string): Promise<QrpcTaskIdempotencyMatch[]> | QrpcTaskIdempotencyMatch[];
     deleteResult(scope: string, taskId: string): Promise<void> | void;
-    releaseIdempotency(scope: string, service: string, method: string, idempotencyKey: string): Promise<void> | void;
+    /**
+     * Release an idempotency index entry. When `expectedTaskId` is provided,
+     * implementations must atomically delete only if the index still points to
+     * that task; callers should always pass it when cleaning up a task record.
+     */
+    releaseIdempotency(scope: string, service: string, method: string, idempotencyKey: string, expectedTaskId?: string): Promise<void> | void;
     purgeExpired(now?: number): Promise<void> | void;
     reserve?(reservation: QrpcTaskReservation): Promise<void> | void;
     release?(reservation: QrpcTaskReservation): Promise<void> | void;
@@ -158,7 +163,7 @@ export declare class InMemoryTaskStore implements QrpcTaskStore, QrpcScopedTaskS
     findByIdempotency(scope: string, service: string, method: string, idempotencyKey: string): QrpcTaskIdempotencyMatch | undefined;
     findByIdempotencyByKey(scope: string, idempotencyKey: string): QrpcTaskIdempotencyMatch[];
     deleteResult(scope: string, taskId: string): void;
-    releaseIdempotency(scope: string, service: string, method: string, idempotencyKey: string): void;
+    releaseIdempotency(scope: string, service: string, method: string, idempotencyKey: string, expectedTaskId?: string): void;
     stats(): {
         records: number;
         resultBytes: number;

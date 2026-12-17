@@ -9,6 +9,7 @@ import {
 } from '../interfaces';
 import { QrpcError, QrpcErrorCode, QrpcErrorInfo } from '../errors';
 import { isCallReplayed, markCallContext, setCallPolicyRuntime } from '../context';
+import { hasRpcContextStorage } from '../remote';
 import { QRPC_TASK_SERVICE, QrpcTaskRegistry } from '../tasks';
 import { QrpcMetricName, QrpcMetrics, emitQrpcMetric } from '../metrics';
 import { serializationError } from '../utils/serializationError';
@@ -125,6 +126,12 @@ export const dispatchCall = async (
         return safeError(QrpcErrorCode.INTERNAL_ERROR, 'Invalid policy configuration.');
     }
     const policyEnabled = policyValidation.enabled;
+    if (policyEnabled && !hasRpcContextStorage()) {
+        return safeError(
+            QrpcErrorCode.INTERNAL_ERROR,
+            'Protected mode requires async call context storage.',
+        );
+    }
     const policyTimeoutMs = policyValidation.timeoutMs;
     const afterCallTimeoutMs = policyValidation.afterCallTimeoutMs;
     const maxAuditQueue = policyValidation.maxAuditQueue;

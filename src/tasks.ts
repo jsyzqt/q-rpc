@@ -159,11 +159,17 @@ export interface QrpcScopedTaskStore {
         idempotencyKey: string,
     ): Promise<QrpcTaskIdempotencyMatch[]> | QrpcTaskIdempotencyMatch[];
     deleteResult(scope: string, taskId: string): Promise<void> | void;
+    /**
+     * Release an idempotency index entry. When `expectedTaskId` is provided,
+     * implementations must atomically delete only if the index still points to
+     * that task; callers should always pass it when cleaning up a task record.
+     */
     releaseIdempotency(
         scope: string,
         service: string,
         method: string,
         idempotencyKey: string,
+        expectedTaskId?: string,
     ): Promise<void> | void;
     purgeExpired(now?: number): Promise<void> | void;
     reserve?(reservation: QrpcTaskReservation): Promise<void> | void;
@@ -206,6 +212,17 @@ export class SequentialTaskIdGenerator implements QrpcTaskIdGenerator {
 
 const encodeTuple = (parts: readonly string[]): string => {
     return parts.map(part => `${part.length}:${part}`).join('|');
+};
+
+const releaseLegacyIdempotency = (
+    index: Map<string, string>,
+    key: string,
+    expectedTaskId: string,
+): boolean => {
+    if (index.get(key) !== expectedTaskId) {
+        return false;
+    }
+    return index.delete(key);
 };
 
 const resultDeadlineOf = (record: QrpcTaskRecord): number | undefined => {
@@ -432,8 +449,8 @@ export class InMemoryTaskStore implements QrpcTaskStore, QrpcScopedTaskStore {
     public delete(taskId: string): void {
         const record = this.tasks.get(taskId);
         this.tasks.delete(taskId);
-        if (record?.idempotencyKey) {
-            this.idempotency.delete(record.idempotencyKey);
+        if (record?.idempotencyKey !== undefined) {
+            releaseLegacyIdempotency(this.idempotency, record.idempotencyKey, taskId);
         }
     }
 
@@ -517,8 +534,16 @@ export class InMemoryTaskStore implements QrpcTaskStore, QrpcScopedTaskStore {
         service: string,
         method: string,
         idempotencyKey: string,
+        expectedTaskId?: string,
     ): void {
         const key = encodeTuple([scope, service, method, idempotencyKey]);
+        const entry = this.scopedIdempotency.get(key);
+        if (!entry || entry.scope !== scope) {
+            return;
+        }
+        if (expectedTaskId !== undefined && entry.taskId !== expectedTaskId) {
+            return;
+        }
         this.scopedIdempotency.delete(key);
     }
 
@@ -563,9 +588,7 @@ export class InMemoryTaskStore implements QrpcTaskStore, QrpcScopedTaskStore {
             const idemDeadline = idempotencyDeadlineOf(record);
             if (idemDeadline !== undefined && idemDeadline <= now && record.idempotencyKey !== undefined) {
                 // Never remove a newer lifecycle's index that reused the same key.
-                if (this.idempotency.get(record.idempotencyKey) === record.taskId) {
-                    this.idempotency.delete(record.idempotencyKey);
-                }
+                releaseLegacyIdempotency(this.idempotency, record.idempotencyKey, record.taskId);
             }
         }
         // Scoped tasks retain a tombstone (so reads can report TASK_EXPIRED),
@@ -580,11 +603,13 @@ export class InMemoryTaskStore implements QrpcTaskStore, QrpcScopedTaskStore {
                 if (idemDeadline !== undefined && idemDeadline <= now && record.idempotencyKey !== undefined) {
                     // An old tombstone must not delete an index entry that now
                     // belongs to a newer task reusing the same idempotency key.
-                    const key = encodeTuple([scope, record.service, record.method, record.idempotencyKey]);
-                    const entry = this.scopedIdempotency.get(key);
-                    if (entry && entry.scope === scope && entry.taskId === record.taskId) {
-                        this.scopedIdempotency.delete(key);
-                    }
+                    this.releaseIdempotency(
+                        scope,
+                        record.service,
+                        record.method,
+                        record.idempotencyKey,
+                        record.taskId,
+                    );
                 }
             }
         }
@@ -1194,7 +1219,13 @@ export class QrpcTaskRegistry {
         if (idempotencyKey !== undefined) {
             keyBundle = await scoped.findByIdempotency(scope, callService, callMethod, idempotencyKey);
             if (keyBundle && this.isIdempotencyExpired(keyBundle.record)) {
-                await scoped.releaseIdempotency(scope, callService, callMethod, idempotencyKey);
+                await scoped.releaseIdempotency(
+                    scope,
+                    callService,
+                    callMethod,
+                    idempotencyKey,
+                    keyBundle.record.taskId,
+                );
                 keyBundle = undefined;
             }
         }
@@ -1290,7 +1321,13 @@ export class QrpcTaskRegistry {
         try {
             begun = await scoped.begin(scope, record, digest);
             if (begun.status !== 'created' && begun.record && idempotencyKey !== undefined && this.isIdempotencyExpired(begun.record)) {
-                await scoped.releaseIdempotency(scope, callService, callMethod, idempotencyKey);
+                await scoped.releaseIdempotency(
+                    scope,
+                    callService,
+                    callMethod,
+                    idempotencyKey,
+                    begun.record.taskId,
+                );
                 begun = await scoped.begin(scope, record, digest);
             }
         } finally {

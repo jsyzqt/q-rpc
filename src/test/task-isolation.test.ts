@@ -307,7 +307,13 @@ const main = async () => {
 
         store.deleteResult('scope-a', 'task-1');
         assert.strictEqual(store.get('scope-a', 'task-1')?.result, undefined, 'result body deleted independently');
-        store.releaseIdempotency('scope-a', 'svc', 'work', 'key');
+        store.releaseIdempotency('scope-a', 'svc', 'work', 'key', 'task-2');
+        assert.strictEqual(
+            store.findByIdempotency('scope-a', 'svc', 'work', 'key')?.record.taskId,
+            'task-1',
+            'conditional release ignores a mismatched expected task id',
+        );
+        store.releaseIdempotency('scope-a', 'svc', 'work', 'key', 'task-1');
         assert.strictEqual(
             store.findByIdempotency('scope-a', 'svc', 'work', 'key'),
             undefined,

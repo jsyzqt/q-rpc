@@ -1,9 +1,11 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.getCallPolicyRuntime = exports.setCallPolicyRuntime = exports.isCallReplayed = exports.markCallReplayed = exports.isQrpcCallContext = exports.markCallContext = void 0;
-const CALL_CONTEXT_MARKER = Symbol('qrpc.callContext');
-const CALL_REPLAYED_MARKER = Symbol('qrpc.callReplayed');
-const CALL_POLICY_RUNTIME_MARKER = Symbol('qrpc.callPolicyRuntime');
+// Shared global symbols keep context markers recognizable even if a consumer
+// mixes separately bundled copies of the library.
+const CALL_CONTEXT_MARKER = Symbol.for('qrpc.callContext');
+const CALL_REPLAYED_MARKER = Symbol.for('qrpc.callReplayed');
+const CALL_POLICY_RUNTIME_MARKER = Symbol.for('qrpc.callPolicyRuntime');
 /** Mark a structured call context so parseMethod can separate it from business args. */
 const markCallContext = (context) => {
     Object.defineProperty(context, CALL_CONTEXT_MARKER, {

@@ -23,6 +23,8 @@ export declare const getRpcContext: () => any[] | undefined;
  * the current call, safe to read across awaits (on Node).
  */
 export declare const getRpcCallContext: () => QrpcCallContext | undefined;
+/** True when AsyncLocalStorage-backed per-call context storage is available. */
+export declare const hasRpcContextStorage: () => boolean;
 export declare class qRPCServer<T> implements QrpcDispatcher {
     private readonly registerService;
     private readonly serviceMethods;

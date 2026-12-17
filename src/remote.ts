@@ -59,6 +59,9 @@ export const getRpcContext = (): any[] | undefined => rpcContextStorage?.getStor
  */
 export const getRpcCallContext = (): QrpcCallContext | undefined => rpcContextStorage?.getStore()?.call;
 
+/** True when AsyncLocalStorage-backed per-call context storage is available. */
+export const hasRpcContextStorage = (): boolean => !!rpcContextStorage;
+
 
 // type VariableCheckListType = {
 //     name: string,

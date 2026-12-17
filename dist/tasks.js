@@ -29,6 +29,12 @@ exports.SequentialTaskIdGenerator = SequentialTaskIdGenerator;
 const encodeTuple = (parts) => {
     return parts.map(part => `${part.length}:${part}`).join('|');
 };
+const releaseLegacyIdempotency = (index, key, expectedTaskId) => {
+    if (index.get(key) !== expectedTaskId) {
+        return false;
+    }
+    return index.delete(key);
+};
 const resultDeadlineOf = (record) => {
     var _a;
     return (_a = record.resultExpiresAt) !== null && _a !== void 0 ? _a : record.expiresAt;
@@ -235,8 +241,8 @@ class InMemoryTaskStore {
     delete(taskId) {
         const record = this.tasks.get(taskId);
         this.tasks.delete(taskId);
-        if (record === null || record === void 0 ? void 0 : record.idempotencyKey) {
-            this.idempotency.delete(record.idempotencyKey);
+        if ((record === null || record === void 0 ? void 0 : record.idempotencyKey) !== undefined) {
+            releaseLegacyIdempotency(this.idempotency, record.idempotencyKey, taskId);
         }
     }
     findByIdempotencyKey(key) {
@@ -308,8 +314,15 @@ class InMemoryTaskStore {
             record.version = ((_b = record.version) !== null && _b !== void 0 ? _b : 0) + 1;
         }
     }
-    releaseIdempotency(scope, service, method, idempotencyKey) {
+    releaseIdempotency(scope, service, method, idempotencyKey, expectedTaskId) {
         const key = encodeTuple([scope, service, method, idempotencyKey]);
+        const entry = this.scopedIdempotency.get(key);
+        if (!entry || entry.scope !== scope) {
+            return;
+        }
+        if (expectedTaskId !== undefined && entry.taskId !== expectedTaskId) {
+            return;
+        }
         this.scopedIdempotency.delete(key);
     }
     stats() {
@@ -355,9 +368,7 @@ class InMemoryTaskStore {
             const idemDeadline = idempotencyDeadlineOf(record);
             if (idemDeadline !== undefined && idemDeadline <= now && record.idempotencyKey !== undefined) {
                 // Never remove a newer lifecycle's index that reused the same key.
-                if (this.idempotency.get(record.idempotencyKey) === record.taskId) {
-                    this.idempotency.delete(record.idempotencyKey);
-                }
+                releaseLegacyIdempotency(this.idempotency, record.idempotencyKey, record.taskId);
             }
         }
         // Scoped tasks retain a tombstone (so reads can report TASK_EXPIRED),
@@ -372,11 +383,7 @@ class InMemoryTaskStore {
                 if (idemDeadline !== undefined && idemDeadline <= now && record.idempotencyKey !== undefined) {
                     // An old tombstone must not delete an index entry that now
                     // belongs to a newer task reusing the same idempotency key.
-                    const key = encodeTuple([scope, record.service, record.method, record.idempotencyKey]);
-                    const entry = this.scopedIdempotency.get(key);
-                    if (entry && entry.scope === scope && entry.taskId === record.taskId) {
-                        this.scopedIdempotency.delete(key);
-                    }
+                    this.releaseIdempotency(scope, record.service, record.method, record.idempotencyKey, record.taskId);
                 }
             }
         }
@@ -850,7 +857,7 @@ class QrpcTaskRegistry {
         if (idempotencyKey !== undefined) {
             keyBundle = await scoped.findByIdempotency(scope, callService, callMethod, idempotencyKey);
             if (keyBundle && this.isIdempotencyExpired(keyBundle.record)) {
-                await scoped.releaseIdempotency(scope, callService, callMethod, idempotencyKey);
+                await scoped.releaseIdempotency(scope, callService, callMethod, idempotencyKey, keyBundle.record.taskId);
                 keyBundle = undefined;
             }
         }
@@ -946,7 +953,7 @@ class QrpcTaskRegistry {
         try {
             begun = await scoped.begin(scope, record, digest);
             if (begun.status !== 'created' && begun.record && idempotencyKey !== undefined && this.isIdempotencyExpired(begun.record)) {
-                await scoped.releaseIdempotency(scope, callService, callMethod, idempotencyKey);
+                await scoped.releaseIdempotency(scope, callService, callMethod, idempotencyKey, begun.record.taskId);
                 begun = await scoped.begin(scope, record, digest);
             }
         }
