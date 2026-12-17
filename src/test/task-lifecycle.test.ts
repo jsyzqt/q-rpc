@@ -300,6 +300,34 @@ const main = async () => {
         assert.strictEqual(service.workCalls['value-1'], 2, 'business executed again after dedup release');
         const oldTaskQuery = await setup.invokeTask('alice', 'get', [taskId]);
         assert.strictEqual(oldTaskQuery.error?.code, QrpcErrorCode.TASK_EXPIRED, 'old task tombstone still expired');
+
+        // A new lifecycle reusing the key must keep its dedup index even after
+        // the old tombstone goes through purge/cleanup.
+        const replayAfterNewLifecycle = await setup.invokeBusiness(
+            'alice', 'work', ['value-1'], { idempotencyKey: 'ttl-key' },
+        );
+        assert.strictEqual(replayAfterNewLifecycle.isErr, false, 'new lifecycle replay succeeds');
+        assert.strictEqual(replayAfterNewLifecycle.taskId, afterIdemExpiry.taskId, 'new lifecycle replay reuses task id');
+        assert.strictEqual(service.workCalls['value-1'], 2, 'new lifecycle replay does not execute again');
+        assert.ok(
+            await scopedStore.findByIdempotency('t1:alice', 'svc', 'work', 'ttl-key'),
+            'new lifecycle idempotency index survives old tombstone cleanup',
+        );
+
+        // Third lifecycle after the second idempotency retention expires.
+        now = 1600;
+        await scopedStore.purgeExpired(now);
+        const thirdLifecycle = await setup.invokeBusiness(
+            'alice', 'work', ['value-1'], { idempotencyKey: 'ttl-key' },
+        );
+        assert.strictEqual(thirdLifecycle.isErr, false, 'third lifecycle allowed');
+        assert.notStrictEqual(thirdLifecycle.taskId, afterIdemExpiry.taskId, 'third lifecycle gets new task id');
+        assert.strictEqual(service.workCalls['value-1'], 3, 'third lifecycle executes once');
+        const thirdReplay = await setup.invokeBusiness(
+            'alice', 'work', ['value-1'], { idempotencyKey: 'ttl-key' },
+        );
+        assert.strictEqual(thirdReplay.taskId, thirdLifecycle.taskId, 'third lifecycle replay reuses task id');
+        assert.strictEqual(service.workCalls['value-1'], 3, 'third lifecycle replay does not execute');
     }
 
     // 2. C02: cancellation enters cancelling, duplicate cancels are idempotent,
@@ -732,6 +760,17 @@ const main = async () => {
         const newAfterIdem = await call('work', ['legacy'], 'svc', { idempotencyKey: 'legacy-ttl' });
         assert.strictEqual(newAfterIdem.isErr, false, 'legacy new task after idempotency expiry');
         assert.strictEqual(service.workCalls.legacy, 2, 'legacy business ran again after dedup release');
+        const legacyReplayAfterNew = await call('work', ['legacy'], 'svc', { idempotencyKey: 'legacy-ttl' });
+        assert.strictEqual(legacyReplayAfterNew.taskId, newAfterIdem.taskId, 'legacy replay reuses new task id');
+        assert.strictEqual(service.workCalls.legacy, 2, 'legacy replay does not execute again');
+        now = 1600;
+        const legacyThird = await call('work', ['legacy'], 'svc', { idempotencyKey: 'legacy-ttl' });
+        assert.strictEqual(legacyThird.isErr, false, 'legacy third lifecycle allowed');
+        assert.notStrictEqual(legacyThird.taskId, newAfterIdem.taskId, 'legacy third lifecycle gets new task id');
+        assert.strictEqual(service.workCalls.legacy, 3, 'legacy third lifecycle executes once');
+        const legacyThirdReplay = await call('work', ['legacy'], 'svc', { idempotencyKey: 'legacy-ttl' });
+        assert.strictEqual(legacyThirdReplay.taskId, legacyThird.taskId, 'legacy third replay reuses task id');
+        assert.strictEqual(service.workCalls.legacy, 3, 'legacy third replay does not execute');
     }
 
     console.log('all task lifecycle tests passed');

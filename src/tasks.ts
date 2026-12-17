@@ -562,7 +562,10 @@ export class InMemoryTaskStore implements QrpcTaskStore, QrpcScopedTaskStore {
             }
             const idemDeadline = idempotencyDeadlineOf(record);
             if (idemDeadline !== undefined && idemDeadline <= now && record.idempotencyKey !== undefined) {
-                this.idempotency.delete(record.idempotencyKey);
+                // Never remove a newer lifecycle's index that reused the same key.
+                if (this.idempotency.get(record.idempotencyKey) === record.taskId) {
+                    this.idempotency.delete(record.idempotencyKey);
+                }
             }
         }
         // Scoped tasks retain a tombstone (so reads can report TASK_EXPIRED),
@@ -575,7 +578,13 @@ export class InMemoryTaskStore implements QrpcTaskStore, QrpcScopedTaskStore {
                 }
                 const idemDeadline = record.idempotencyExpiresAt ?? record.expiresAt;
                 if (idemDeadline !== undefined && idemDeadline <= now && record.idempotencyKey !== undefined) {
-                    this.releaseIdempotency(scope, record.service, record.method, record.idempotencyKey);
+                    // An old tombstone must not delete an index entry that now
+                    // belongs to a newer task reusing the same idempotency key.
+                    const key = encodeTuple([scope, record.service, record.method, record.idempotencyKey]);
+                    const entry = this.scopedIdempotency.get(key);
+                    if (entry && entry.scope === scope && entry.taskId === record.taskId) {
+                        this.scopedIdempotency.delete(key);
+                    }
                 }
             }
         }

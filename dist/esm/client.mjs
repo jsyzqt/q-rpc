@@ -1363,7 +1363,9 @@ var InMemoryTaskStore = class {
       }
       const idemDeadline = idempotencyDeadlineOf(record);
       if (idemDeadline !== void 0 && idemDeadline <= now && record.idempotencyKey !== void 0) {
-        this.idempotency.delete(record.idempotencyKey);
+        if (this.idempotency.get(record.idempotencyKey) === record.taskId) {
+          this.idempotency.delete(record.idempotencyKey);
+        }
       }
     }
     for (const [scope, scopeTasks] of this.scopedTasks) {
@@ -1374,7 +1376,11 @@ var InMemoryTaskStore = class {
         }
         const idemDeadline = record.idempotencyExpiresAt ?? record.expiresAt;
         if (idemDeadline !== void 0 && idemDeadline <= now && record.idempotencyKey !== void 0) {
-          this.releaseIdempotency(scope, record.service, record.method, record.idempotencyKey);
+          const key = encodeTuple([scope, record.service, record.method, record.idempotencyKey]);
+          const entry = this.scopedIdempotency.get(key);
+          if (entry && entry.scope === scope && entry.taskId === record.taskId) {
+            this.scopedIdempotency.delete(key);
+          }
         }
       }
     }

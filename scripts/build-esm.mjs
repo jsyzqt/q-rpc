@@ -20,5 +20,13 @@ for (const target of targets) {
         packages: 'external',
         sourcemap: true,
         logLevel: 'silent',
+        // Node ESM bundles need a `require` shim so lazy Node-only modules
+        // (AsyncLocalStorage via async_hooks) load correctly. Browser bundles
+        // deliberately omit this banner.
+        banner: target.platform === 'node'
+            ? {
+                js: "import { createRequire as __qrpcCreateRequire } from 'node:module'; const require = __qrpcCreateRequire(import.meta.url);",
+            }
+            : undefined,
     });
 }
